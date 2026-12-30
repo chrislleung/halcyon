@@ -32,6 +32,13 @@ desktop.ini
 # Local Graphify knowledge graph artifacts
 /graphify-out/
 
+# Git worktrees (created by multi-agent development) -
+# Worktree directories are repo siblings, ignored at repo root
+
+# Claude Code session configuration
+/.claude/settings.json
+/.claude/settings.local.json
+
 # Local-only engineering notes (kept locally, not published to GitHub)
 /AGENTS.md
 /DECISIONS.md
