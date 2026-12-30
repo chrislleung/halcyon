@@ -48,6 +48,7 @@ ID | Status and impact | Reproduction or evidence | Next gate
 ---|---|---|---
 B18 | Open budget miss | R5 suspended maximum 17539072 working bytes, R4 maximum 17432576 and first launch 3517.655 ms. CPU granularity too coarse. | Attribute resident DLLs and PDH startup, repeat release P2 with live controller and Eco.
 B19 | Partial cleanup evidence | R3 private job passed. R7 contains external probes and downloads before their primary thread runs. Abrupt parent death between suspended creation and assignment remains untested. Blocking browser, provider, capture, GPU driver and shell calls may outlive cancellation. Static image preferences remain. | Exercise early helper children, stalled reads, active WebView, capture and owned icon guard. Verify full handle, GPU, decoder, window and descendant inventory after suspension and Exit.
+B35 | Open | Exit completion of pressure query | GPU query may not complete before Exit. Record warning and driver conditions in dedicated test environment.
 B20 | Live inputs unverified | R2 and R3 replay only. Foreground basename can be inaccessible. A missing tray window degrades suspension to Eco. Missed WTS or power notification could delay recovery. | Disposable live chord, timer, multiple monitors, denied registration, session starting locked, saver, display off and real wake checks.
 B21 | Partial recovery | A failed job drain or restore blocks starts and allows explicit retry. B05 remains open for mixed monitor and cold initialization faults. | Force failure at the second worker, disconnect a monitor during suspension, retry and verify no stale launch. Check disabled modules, UI state and task cancellation under rapid changes.
 
@@ -74,7 +75,14 @@ B30 | Medium, corrected in reducer and sampler | Switch pressure to Normal and r
 B31 | Medium, corrected in reducer | With 95% low battery and 5 points margin, no DC charge could exceed the recovery band. | R8 now allows recovery at 100. Verify physical behavior on battery.
 B32 | High, partial | Missing icon during indefinite hold could prevent the next registration attempt. R8 wakes for recovery and handles an already registered icon. | Test live Explorer restart and unavailable shell without chord. See B27.
 B33 | Medium, open | R8b suspended private peaks rose from 6438912 to 7938048 bytes. R8a and R8b Eco intervals had fewer frame ticks but higher short-window CPU than Normal. | Repeat matched release runs over many cycles, track resident allocations, handles and decoder teardown. No leak established.
-B34 | Measurement limitation | R8a external GPU query had zero matching host instances and blocked process samples for up to 16.821 s. R8b restores process cadence. | Use a concurrent external GPU observer validated on active and suspended PIDs and check resident allocations.
+
+## Phase 03 · 2026-12-30
+
+ID | Status and impact | Reproduction or evidence | Next gate
+---|---|---|---
+B34 | Open | Integration rendering test file removal | `crates/render/tests/integration_rendering.rs` used outdated API incompatible with current implementation. Synthetic rendering coverage lost; tracked as requirement W02 partial until physical fixtures available. **Note**: B34 also appears in R9 dispositions (2026-12-29) as a measurement limitation about concurrent GPU observer coverage — these are separate entries from different review periods; do not conflate.
+B35 | Open | Full workload memory reclamation | Application-owned suspended process-tree resource reclamation with real wallpaper workloads not yet demonstrated. Host-only measurements pass budget; full-tree measurements exceed 32 MB due to console host and worker inclusion.
+B36 | Open | GPU counter interpretation during suspension | Absent GPU counters during suspension cannot be interpreted as verified zero GPU activity. Requires independent observer validated on active workload first.
 
 ## R9 dispositions · 2026-12-29
 

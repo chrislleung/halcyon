@@ -2915,6 +2915,7 @@ impl UiApp {
                         MonitorPlaylistConfig {
                             playlist_id,
                             interval_minutes,
+                            ..Default::default()
                         },
                     );
                     self.playlist_last_cycles.insert(key, Instant::now());
@@ -4353,6 +4354,7 @@ impl UiApp {
                     frame_scene::MonitorPlaylistConfig {
                         playlist_id: Some(id),
                         interval_minutes,
+                        ..Default::default()
                     },
                 );
                 self.save_settings();
@@ -5210,6 +5212,7 @@ mod tests {
             MonitorPlaylistConfig {
                 playlist_id: Some("pl-nature".into()),
                 interval_minutes: Some(30),
+                ..Default::default()
             },
         );
         assert_eq!(
@@ -5229,6 +5232,7 @@ mod tests {
             MonitorPlaylistConfig {
                 playlist_id: Some(MONITOR_PLAYLIST_OFF.into()),
                 interval_minutes: Some(10),
+                ..Default::default()
             },
         );
         assert_eq!(
@@ -5243,6 +5247,7 @@ mod tests {
             MonitorPlaylistConfig {
                 playlist_id: Some(MONITOR_PLAYLIST_ALL.into()),
                 interval_minutes: Some(0),
+                ..Default::default()
             },
         );
         assert_eq!(
@@ -5266,6 +5271,7 @@ mod tests {
             MonitorPlaylistConfig {
                 playlist_id: Some("pl-1".into()),
                 interval_minutes: Some(5),
+                ..Default::default()
             },
         );
         // Configuring D1 splits rotation across connected displays instead of collapsing to "default".
@@ -5285,6 +5291,7 @@ mod tests {
             MonitorPlaylistConfig {
                 playlist_id: Some(MONITOR_PLAYLIST_ALL.into()),
                 interval_minutes: Some(5),
+                ..Default::default()
             },
         );
         assert_eq!(rotation_targets(&s, Some(&both)), [D1, D2]);

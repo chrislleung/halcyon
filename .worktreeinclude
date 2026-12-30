@@ -1,0 +1,5 @@
+# Worktree include file for Claude Code multi-agent development
+# Automatically created worktrees will include these files
+
+AGENTS.md
+DECISIONS.md
