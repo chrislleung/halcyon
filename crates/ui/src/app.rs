@@ -2915,6 +2915,7 @@ impl UiApp {
                         MonitorPlaylistConfig {
                             playlist_id,
                             interval_minutes,
+                            ..Default::default()
                         },
                     );
                     self.playlist_last_cycles.insert(key, Instant::now());
@@ -4353,6 +4354,7 @@ impl UiApp {
                     frame_scene::MonitorPlaylistConfig {
                         playlist_id: Some(id),
                         interval_minutes,
+                                        ..Default::default()
                     },
                 );
                 self.save_settings();
