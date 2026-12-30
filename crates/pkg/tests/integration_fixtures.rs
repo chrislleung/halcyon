@@ -2,7 +2,7 @@
 //! These are legally redistributable, deterministic fixtures that exercise
 //! supported wallpaper formats without requiring proprietary content.
 
-use frame_pkg::{build_synthetic_pkg, build_synthetic_tex_v3, TexFile};
+use frame_pkg::{TexFile, build_synthetic_pkg, build_synthetic_tex_v3};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -58,9 +58,12 @@ pub fn create_minimal_scene_wallpaper(root: &Path) -> Result<PathBuf, String> {
     let tex_bytes = build_synthetic_tex_v3(
         0, // RGBA8888
         0, // no flags
-        4, 4, 4, 4, // 4x4 texture
-        -1, // raw format
-        false, // no LZ4
+        4,
+        4,
+        4,
+        4,                            // 4x4 texture
+        -1,                           // raw format
+        false,                        // no LZ4
         &[0, 200, 0, 255].repeat(16), // green pixels
     );
     fs::write(project_dir.join("materials/bg.tex"), tex_bytes).map_err(|e| e.to_string())?;
@@ -185,7 +188,8 @@ pub fn create_test_playlist(root: &Path) -> Result<PathBuf, String> {
     let wallpaper3 = create_minimal_video_wallpaper(&playlist_dir)?;
 
     // Create playlist.json
-    let playlist_json = format!(r#"{{
+    let playlist_json = format!(
+        r#"{{
         "version": 1,
         "name": "Test Playlist",
         "wallpapers": [
@@ -195,7 +199,7 @@ pub fn create_test_playlist(root: &Path) -> Result<PathBuf, String> {
         ],
         "shuffle": false,
         "loop": true
-    }}"#, 
+    }}"#,
         wallpaper1.file_name().unwrap().to_string_lossy(),
         wallpaper2.file_name().unwrap().to_string_lossy(),
         wallpaper3.file_name().unwrap().to_string_lossy()
@@ -239,11 +243,7 @@ pub fn create_unsupported_format_tex(root: &Path) -> Result<PathBuf, String> {
     // Format ID 999 = unsupported
     let tex_bytes = build_synthetic_tex_v3(
         999, // unsupported format
-        0,
-        4, 4, 4, 4,
-        -1,
-        false,
-        &[0; 64],
+        0, 4, 4, 4, 4, -1, false, &[0; 64],
     );
     fs::write(&tex_path, tex_bytes).map_err(|e| e.to_string())?;
     Ok(tex_path)
@@ -252,9 +252,7 @@ pub fn create_unsupported_format_tex(root: &Path) -> Result<PathBuf, String> {
 /// Creates a truncated .tex file.
 pub fn create_truncated_tex(root: &Path) -> Result<PathBuf, String> {
     let tex_path = root.join("truncated.tex");
-    let mut tex_bytes = build_synthetic_tex_v3(
-        0, 0, 4, 4, 4, 4, -1, false, &[0; 64],
-    );
+    let mut tex_bytes = build_synthetic_tex_v3(0, 0, 4, 4, 4, 4, -1, false, &[0; 64]);
     // Truncate the file
     tex_bytes.truncate(tex_bytes.len() / 2);
     fs::write(&tex_path, tex_bytes).map_err(|e| e.to_string())?;
@@ -264,9 +262,7 @@ pub fn create_truncated_tex(root: &Path) -> Result<PathBuf, String> {
 /// Creates a .tex with LZ4 decompression size mismatch.
 pub fn create_lz4_mismatch_tex(root: &Path) -> Result<PathBuf, String> {
     let tex_path = root.join("lz4_mismatch.tex");
-    let mut tex_bytes = build_synthetic_tex_v3(
-        0, 0, 8, 8, 8, 8, -1, true, &[0; 64],
-    );
+    let mut tex_bytes = build_synthetic_tex_v3(0, 0, 8, 8, 8, 8, -1, true, &[0; 64]);
     // Corrupt the promised decompressed size
     let promised_at = 9 + 9 + 28 + 9 + 8 + 4 + 12; // offset to promised size
     if promised_at + 4 <= tex_bytes.len() {
@@ -278,20 +274,20 @@ pub fn create_lz4_mismatch_tex(root: &Path) -> Result<PathBuf, String> {
 
 /// Creates a test fixture directory with all synthetic wallpaper types.
 pub fn create_all_fixtures(root: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut fixtures = Vec::new();
-    
-    fixtures.push(create_minimal_scene_wallpaper(root)?);
-    fixtures.push(create_minimal_video_wallpaper(root)?);
-    fixtures.push(create_minimal_web_wallpaper(root)?);
-    fixtures.push(create_minimal_image_wallpaper(root)?);
-    fixtures.push(create_test_playlist(root)?);
-    fixtures.push(create_malformed_pkg(root)?);
-    fixtures.push(create_path_traversal_pkg(root)?);
-    fixtures.push(create_malformed_tex(root)?);
-    fixtures.push(create_unsupported_format_tex(root)?);
-    fixtures.push(create_truncated_tex(root)?);
-    fixtures.push(create_lz4_mismatch_tex(root)?);
-    
+    let fixtures = vec![
+        create_minimal_scene_wallpaper(root)?,
+        create_minimal_video_wallpaper(root)?,
+        create_minimal_web_wallpaper(root)?,
+        create_minimal_image_wallpaper(root)?,
+        create_test_playlist(root)?,
+        create_malformed_pkg(root)?,
+        create_path_traversal_pkg(root)?,
+        create_malformed_tex(root)?,
+        create_unsupported_format_tex(root)?,
+        create_truncated_tex(root)?,
+        create_lz4_mismatch_tex(root)?,
+    ];
+
     Ok(fixtures)
 }
 
@@ -305,14 +301,14 @@ mod tests {
         let temp_dir = env::temp_dir().join(format!("halcyon_fixtures_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
-        
+
         let fixtures = create_all_fixtures(&temp_dir).unwrap();
         assert_eq!(fixtures.len(), 11);
-        
+
         for fixture in &fixtures {
             assert!(fixture.exists(), "Fixture missing: {:?}", fixture);
         }
-        
+
         let _ = fs::remove_dir_all(&temp_dir);
     }
 
@@ -321,21 +317,21 @@ mod tests {
         let temp_dir = env::temp_dir().join(format!("halcyon_scene_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
-        
+
         let project_dir = create_minimal_scene_wallpaper(&temp_dir).unwrap();
         assert!(project_dir.join("project.json").exists());
         assert!(project_dir.join("scene.json").exists());
         assert!(project_dir.join("models/bg.json").exists());
         assert!(project_dir.join("materials/bg.json").exists());
         assert!(project_dir.join("materials/bg.tex").exists());
-        
+
         // Verify the .tex can be parsed
         let tex_bytes = fs::read(project_dir.join("materials/bg.tex")).unwrap();
         let tex = TexFile::from_bytes(&tex_bytes).unwrap();
         assert_eq!(tex.header.format.raw_id(), 0); // RGBA8888
         assert_eq!(tex.header.texture_width, 4);
         assert_eq!(tex.header.texture_height, 4);
-        
+
         let _ = fs::remove_dir_all(&temp_dir);
     }
 
@@ -344,11 +340,11 @@ mod tests {
         let temp_dir = env::temp_dir().join(format!("halcyon_badpkg_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
-        
+
         let pkg_path = create_malformed_pkg(&temp_dir).unwrap();
         let result = frame_pkg::PkgArchive::open(&pkg_path);
         assert!(result.is_err());
-        
+
         let _ = fs::remove_dir_all(&temp_dir);
     }
 
@@ -357,13 +353,13 @@ mod tests {
         let temp_dir = env::temp_dir().join(format!("halcyon_trav_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
-        
+
         let pkg_path = create_path_traversal_pkg(&temp_dir).unwrap();
         let archive = frame_pkg::PkgArchive::open(&pkg_path).unwrap();
         // Extraction should reject unsafe paths
         let extract_result = archive.extract_all(&temp_dir.join("out"));
         assert!(extract_result.is_err());
-        
+
         let _ = fs::remove_dir_all(&temp_dir);
     }
 
@@ -372,16 +368,19 @@ mod tests {
         let temp_dir = env::temp_dir().join(format!("halcyon_badtex_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
-        
+
         let tex_path = create_unsupported_format_tex(&temp_dir).unwrap();
-            let tex = TexFile::from_bytes(&fs::read(&tex_path).unwrap()).unwrap();
-            // Parsing succeeds but format is marked as Unsupported
-            assert!(matches!(tex.header.format, frame_pkg::TexFormat::Unsupported(999)));
-            // Decoding should fail
-            let result = tex.decode_image_to_rgba(0);
+        let tex = TexFile::from_bytes(&fs::read(&tex_path).unwrap()).unwrap();
+        // Parsing succeeds but format is marked as Unsupported
+        assert!(matches!(
+            tex.header.format,
+            frame_pkg::TexFormat::Unsupported(999)
+        ));
+        // Decoding should fail
+        let result = tex.decode_image_to_rgba(0);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("format ID 999"));
-        
+
         let _ = fs::remove_dir_all(&temp_dir);
     }
 
@@ -390,11 +389,11 @@ mod tests {
         let temp_dir = env::temp_dir().join(format!("halcyon_trunc_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
-        
+
         let tex_path = create_truncated_tex(&temp_dir).unwrap();
         let result = TexFile::from_bytes(&fs::read(&tex_path).unwrap());
         assert!(result.is_err());
-        
+
         let _ = fs::remove_dir_all(&temp_dir);
     }
 
@@ -403,12 +402,12 @@ mod tests {
         let temp_dir = env::temp_dir().join(format!("halcyon_lz4_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
-        
+
         let tex_path = create_lz4_mismatch_tex(&temp_dir).unwrap();
         let result = TexFile::from_bytes(&fs::read(&tex_path).unwrap());
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("too large"));
-        
+
         let _ = fs::remove_dir_all(&temp_dir);
     }
 }

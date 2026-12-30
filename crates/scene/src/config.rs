@@ -1918,6 +1918,7 @@ mod tests {
             MonitorPlaylistConfig {
                 playlist_id: Some("pl-chill".into()),
                 interval_minutes: Some(9999),
+                ..Default::default()
             },
         );
         cfg.set_monitor_playlist(
@@ -1925,6 +1926,7 @@ mod tests {
             MonitorPlaylistConfig {
                 playlist_id: Some("deleted-playlist".into()),
                 interval_minutes: None,
+                ..Default::default()
             },
         );
         cfg.sanitize();
@@ -1985,6 +1987,7 @@ mod tests {
             keys: keys.into(),
             playlist_id: playlist.map(Into::into),
             monitor: None,
+            ..Default::default()
         };
         let mut settings = AppSettings {
             playlists: vec![NamedPlaylist {

@@ -83,6 +83,21 @@ Stop before launch if an existing instance has unknown ownership. Record only te
 5. Press Win+L, unlock and check one restore. On the disposable account temporarily set display-off before sleep, wait for panel-off with topology unchanged, then wake by input. Separately use Start > Power > Sleep and wake. Record wall time across sleep. Unplug AC, toggle Energy Saver and Battery Saver where available and vary the low-charge setting across current charge without draining the device. Restore AC, thresholds and power settings. Repeat under indefinite hold. Test cold locked startup via a preconfigured disposable login test harness only.
 6. Use two displays with separate local projects. Unplug the second during restore, reconnect in reverse order and check assignment by display. Repeat with the second project temporarily unavailable. Confirm failed transition warning, no duplicate or stale child, and explicit Resume after repair. Restore the project. Under indefinite hold with the shortcut disabled, use Task Manager > Windows Explorer > Restart **only on that disposable desktop with authorization**. Check tray return within the recovery retries, no unsolicited resume, and successful tray Resume.
 7. In each state include at least 30 s after transitions. Record WebView, helper, renderer, job and GPU allocation disappearance and zero new presents under manual hold. Repeat while closing a browser with queued thumbnails. Select Exit during restoration and again from a fresh held instance. Confirm the manager, descendants, hotkeys and tray disappear, unrelated control survives and the desktop is unchanged. Compare the fresh profile and upstream sentinels. Never infer GPU idle from missing counters.
-8. If the icon disappears wait for shell recovery, then use the configured chord or tray. If still inaccessible, sign out of the disposable account after saving other work. Keep the damaged profile and backup private. With the manager stopped copy the disposable profile directory before attempting repair. For B28 edit only the disposable performance CPU field to zero. Relaunch, verify warning and disabled modules, save an unrelated preference and check the bad field survived. Explicitly configure valid Performance settings and verify persistence on restart. If startup still fails use a fresh ID and base from the commands above, retaining the original. Do not delete an installed profile or kill by name.
+
+## Phase 03 Manual Testing Requirements
+
+The following additional physical verification steps are required for Phase 03 acceptance:
+
+8. **Scene wallpaper suspension/resume:** Apply a licensed Steam Workshop scene wallpaper. Test suspend (Ctrl+Alt+H), verify working set drops below 32 MB in Task Manager, resume and verify wallpaper restoration. Repeat for Eco and Normal modes.
+9. **Video wallpaper suspension/resume:** Apply a video wallpaper. Test suspend/resume cycle. Verify GPU decoder unload and resource reclamation.
+10. **Web wallpaper suspension/resume:** Apply a WebView2 wallpaper. Test suspend/resume cycle. Verify WebView2 child process reclamation and zero new presents.
+11. **Live2D wallpaper suspension/resume:** Apply a Live2D model wallpaper. Test suspend/resume cycle. Verify GPU renderer unload.
+12. **Music wallpaper suspension/resume:** Apply a Spotify/Apple Music wallpaper. Test suspend/resume cycle. Verify audio session state preservation.
+13. **Multi-monitor wallpaper restoration:** Apply wallpapers across multiple monitors. Test suspend/resume. Verify per-monitor restoration and unrelated process preservation.
+14. **Worker crash recovery:** Force a worker crash during suspended hold. Verify recovery and no stale descendants.
+15. **Complete Exit:** From suspended state, execute Exit. Verify no descendants remain, unrelated processes preserved, and desktop is unchanged.
+16. **Battery/AC transitions:** Unplug/plug AC during suspended hold. Verify working set stability and no unexpected process creation.
+17. **Session lock/unlock:** Lock workstation during suspended hold. Unlock and verify resume and state restoration.
+18. **Fullscreen game detection:** Launch a fullscreen game or borderless fullscreen app during wallpaper hold. Verify pause/resume behavior and resource reclamation.
 
 Record unsupported hardware as unexecuted. Restore the original test account power and display configuration. Close the test PowerShell window to clear its process-local environment.
