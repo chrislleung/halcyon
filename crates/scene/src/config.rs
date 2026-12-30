@@ -232,6 +232,21 @@ pub struct MonitorPlaylistConfig {
     /// - `Some(1..=1440)`: rotate this display independently every N minutes
     #[serde(alias = "interval_minutes")]
     pub interval_minutes: Option<u32>,
+    /// Wallpapers in this playlist.
+    #[serde(default)]
+    pub wallpapers: Vec<String>,
+    /// Current index in the playlist.
+    #[serde(default)]
+    pub current_index: usize,
+    /// Shuffle the playlist.
+    #[serde(default)]
+    pub shuffle: bool,
+    /// Loop the playlist.
+    #[serde(default)]
+    pub loop_playlist: bool,
+    /// Play duration in seconds.
+    #[serde(default)]
+    pub play_duration_seconds: u32,
 }
 
 impl MonitorPlaylistConfig {
@@ -256,6 +271,18 @@ pub struct Shortcut {
     pub playlist_id: Option<String>,
     /// Device name of the display it is for, `None` for all of them.
     pub monitor: Option<String>,
+    /// Ctrl modifier.
+    #[serde(default)]
+    pub ctrl: bool,
+    /// Alt modifier.
+    #[serde(default)]
+    pub alt: bool,
+    /// Shift modifier.
+    #[serde(default)]
+    pub shift: bool,
+    /// Key code.
+    #[serde(default)]
+    pub key: u32,
 }
 
 /// The keys of a [`Shortcut`], with the Windows virtual-key code of the one that is not a

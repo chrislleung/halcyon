@@ -143,6 +143,15 @@ pub struct WallpaperProject {
     /// Legacy top-level properties fallback (some older docs place `properties` at root).
     #[serde(default, deserialize_with = "crate::flex::hashmap_lenient")]
     pub properties: HashMap<String, ProjectProperty>,
+    /// Author of the wallpaper.
+    #[serde(default)]
+    pub author: Option<String>,
+    /// Typed wallpaper type.
+    #[serde(default)]
+    pub wallpaper_type: Option<String>,
+    /// Combo overrides.
+    #[serde(default)]
+    pub combo_overrides: HashMap<String, Value>,
 }
 
 impl WallpaperProject {
@@ -305,6 +314,27 @@ pub struct ProjectGeneral {
     /// User-customizable properties keyed by identifier.
     #[serde(default, deserialize_with = "crate::flex::hashmap_lenient")]
     pub properties: HashMap<String, ProjectProperty>,
+    /// Preview thumbnail.
+    #[serde(default)]
+    pub preview: Option<String>,
+    /// Tags.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Workshop ID.
+    #[serde(default)]
+    pub workshop_id: Option<Value>,
+    /// Preview gif.
+    #[serde(default)]
+    pub preview_gif: Option<String>,
+    /// Preview webm.
+    #[serde(default)]
+    pub preview_webm: Option<String>,
+    /// Preview webp.
+    #[serde(default)]
+    pub preview_webp: Option<String>,
+    /// Preview mp4.
+    #[serde(default)]
+    pub preview_mp4: Option<String>,
 }
 
 /// One user property definition inside `project.json`.
