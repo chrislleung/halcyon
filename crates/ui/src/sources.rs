@@ -157,7 +157,8 @@ pub fn external_downloads_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("frame-rust").join("downloads")
+    base.join(frame_scene::profile::data_dir())
+        .join("downloads")
 }
 
 /// Base directory storing wallpapers downloaded from free keyless external sources.
@@ -167,7 +168,8 @@ pub fn external_downloads_dir() -> PathBuf {
 #[must_use]
 pub fn external_downloads_dir() -> PathBuf {
     let base = frame_scene::linux_paths::data_home().unwrap_or_else(std::env::temp_dir);
-    base.join("frame-rust").join("downloads")
+    base.join(frame_scene::profile::data_dir())
+        .join("downloads")
 }
 
 /// Fetches one page from the requested external free wallpaper provider.

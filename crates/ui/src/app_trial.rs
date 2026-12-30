@@ -89,6 +89,13 @@ impl Default for TrialState {
 }
 
 impl TrialState {
+    #[cfg(windows)]
+    pub(super) fn original(&self) -> Option<crate::trial::Snapshot> {
+        match &self.current.as_ref()?.phase {
+            Phase::Playing { snapshot, .. } => Some(snapshot.clone()),
+            _ => None,
+        }
+    }
     /// A new trial's ID and its folder name under the trial folder.
     fn next(&mut self) -> (u64, PathBuf) {
         self.last_id += 1;
@@ -251,7 +258,7 @@ impl UiApp {
         let root = self.trial.root.clone();
         let done = self.trial.done_tx.clone();
         let progress = self.trial.progress_tx.clone();
-        std::thread::spawn(move || {
+        self.tasks.spawn(move || {
             let result = prepare_root(&root)
                 .map_err(|e| e.to_string())
                 .and_then(|()| {

@@ -12,8 +12,14 @@ fn main() {
             "FileDescription",
             "frame-rust — Windows Live Wallpaper Engine",
         );
-        if let Err(err) = res.compile() {
+        if let Err(err) = res.compile_for("frame-ui") {
             println!("cargo:warning=winresource skipped: {err}");
+        }
+        res.set("ProductName", "Halcyon Development");
+        res.set("OriginalFilename", "halcyon-dev.exe");
+        res.set("FileDescription", "Halcyon development manager");
+        if let Err(err) = res.compile_for("halcyon-dev") {
+            println!("cargo:warning=development resource skipped: {err}");
         }
     }
 }

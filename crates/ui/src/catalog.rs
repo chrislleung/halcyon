@@ -42,7 +42,7 @@ pub fn catalog_install_root() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("frame-rust").join("catalog")
+    base.join(frame_scene::profile::data_dir()).join("catalog")
 }
 
 /// Returns the local directory where 1-click Free Catalog wallpapers are installed
@@ -52,7 +52,7 @@ pub fn catalog_install_root() -> PathBuf {
 #[must_use]
 pub fn catalog_install_root() -> PathBuf {
     let base = frame_scene::linux_paths::data_home().unwrap_or_else(std::env::temp_dir);
-    base.join("frame-rust").join("catalog")
+    base.join(frame_scene::profile::data_dir()).join("catalog")
 }
 
 /// Lists all built-in Free Open Catalog wallpapers, marking any already installed locally.

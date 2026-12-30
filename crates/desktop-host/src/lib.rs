@@ -452,7 +452,13 @@ pub fn lower_process_tree_priority_below_normal() {
 #[cfg(windows)]
 #[must_use]
 pub fn replay_event_name(pid: u32) -> String {
-    format!(r"Local\frame-rust-replay-{pid}")
+    replay_event_in("frame-rust", pid)
+}
+
+#[cfg(windows)]
+#[must_use]
+pub fn replay_event_in(namespace: &str, pid: u32) -> String {
+    format!(r"Local\{namespace}-replay-{pid}")
 }
 
 /// A named event this process waits on; each signal is seen once.

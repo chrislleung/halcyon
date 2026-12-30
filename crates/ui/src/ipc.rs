@@ -22,10 +22,27 @@ use crate::window::WindowsAccentPalette;
 use crate::workshop::WorkshopQuery;
 use crate::workshop::detect_workshop_dir;
 
+pub(crate) fn allowed(request: &UiRequest, development: bool) -> bool {
+    match request {
+        UiRequest::Performance { .. } => development && cfg!(windows),
+        UiRequest::SetResumeOnLaunch { .. } => development,
+        UiRequest::InstallUpdate { .. }
+        | UiRequest::CheckForUpdates
+        | UiRequest::SetAutostart { .. } => !development,
+        _ => true,
+    }
+}
+
 /// Incoming JSON message sent from `app.js` via `window.ipc.postMessage(...)`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "cmd", rename_all = "camelCase")]
 pub enum UiRequest {
+    Performance {
+        command: crate::performance::Command,
+    },
+    SetResumeOnLaunch {
+        enabled: bool,
+    },
     /// Initial hydration request once the DOM has mounted.
     Bootstrap,
     /// Persist and apply the selected UI language immediately.
@@ -879,6 +896,12 @@ impl UiMusicSettingsDto {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiSettingsDto {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub development_profile: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_on_launch: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub performance: Option<crate::performance::Settings>,
     /// Host operating system (`"windows"` or `"linux"`), used by the UI for platform wording.
     pub platform: &'static str,
     /// UI language code (`"en"`, `"zh-CN"`, `"tr"`, `"es"`, `"ar"`, `"fa"`, or `"ru"`).
@@ -986,6 +1009,11 @@ pub struct UiSettingsDto {
 impl From<&AppSettings> for UiSettingsDto {
     fn from(s: &AppSettings) -> Self {
         Self {
+            development_profile: frame_scene::profile::active().map(|p| p.id.as_str()),
+            performance: frame_scene::profile::active()
+                .filter(|_| cfg!(windows))
+                .map(|_| crate::performance::Settings::for_startup(s).0),
+            resume_on_launch: frame_scene::profile::active().map(|_| s.resume_on_launch),
             platform: std::env::consts::OS,
             language: s.language.clone(),
             quality_preset: s.quality_preset.clone(),
@@ -1133,15 +1161,20 @@ fn format_preview_urls(key: &str, path: &Path) -> (String, String, bool) {
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("gif") || e.eq_ignore_ascii_case("webp"));
+    let origin = if frame_scene::profile::active().is_some() {
+        "https://halcyonui.localhost"
+    } else {
+        UI_ORIGIN
+    };
     match stamp {
         Some(v) => (
-            format!("{UI_ORIGIN}/preview/{key}?v={v}"),
-            format!("{UI_ORIGIN}/preview/{key}?mode=thumb&v={v}"),
+            format!("{origin}/preview/{key}?v={v}"),
+            format!("{origin}/preview/{key}?mode=thumb&v={v}"),
             is_animated,
         ),
         None => (
-            format!("{UI_ORIGIN}/preview/{key}"),
-            format!("{UI_ORIGIN}/preview/{key}?mode=thumb"),
+            format!("{origin}/preview/{key}"),
+            format!("{origin}/preview/{key}?mode=thumb"),
             is_animated,
         ),
     }
@@ -2302,5 +2335,33 @@ mod tests {
         let items = build_monitor_items(&laptop, &AppSettings::default());
         assert_eq!((items[0].x, items[0].y), (0, 687));
         assert_eq!((items[0].width, items[0].height), (1920, 1200));
+    }
+}
+
+#[cfg(test)]
+mod development_tests {
+    use super::*;
+    use crate::protocol::{DEV_ENTRY, trusted_dev_message};
+    #[test]
+    fn ipc_is_bound_to_entry_and_identity() {
+        for url in [
+            "https://frameui.localhost/index.html",
+            "https://halcyonui.localhost.evil/index.html",
+            "https://halcyonui.localhost/preview/a",
+            "https://frame.localhost/index.html",
+        ] {
+            assert!(!trusted_dev_message(url, 5));
+        }
+        assert!(!trusted_dev_message(DEV_ENTRY, 1024 * 1024 + 1));
+        assert!(trusted_dev_message(DEV_ENTRY, 30));
+        let resume = serde_json::from_str(r#"{"cmd":"setResumeOnLaunch","enabled":true}"#).unwrap();
+        assert!(allowed(&resume, true));
+        assert!(!allowed(&resume, false));
+        assert!(!allowed(&UiRequest::CheckForUpdates, true));
+        let install = serde_json::from_str(r#"{"cmd":"installUpdate"}"#).unwrap();
+        assert!(!allowed(&install, true));
+        assert!(allowed(&install, false));
+        assert!(!allowed(&UiRequest::SetAutostart { enabled: true }, true));
+        assert!(serde_json::from_str::<UiRequest>(r#"{"cmd":"unknown"}"#).is_err());
     }
 }

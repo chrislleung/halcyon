@@ -153,7 +153,8 @@ fn downloads_root_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("frame-rust").join("downloads")
+    base.join(frame_scene::profile::data_dir())
+        .join("downloads")
 }
 
 #[cfg(target_os = "linux")]
@@ -565,7 +566,8 @@ fn render_live2d_preview_thumbnail(model3_path: &Path, out_png: &Path) -> bool {
     let Some(tools_exe) = locate_frame_tools_exe() else {
         return false;
     };
-    let status = std::process::Command::new(tools_exe)
+    let mut command = std::process::Command::new(tools_exe);
+    command
         .arg("render-live2d")
         .arg(model3_path)
         .arg("--out")
@@ -578,8 +580,17 @@ fn render_live2d_preview_thumbnail(model3_path: &Path, out_png: &Path) -> bool {
         .arg("0.5")
         .creation_flags(CREATE_NO_WINDOW)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+        .stderr(std::process::Stdio::null());
+    if frame_scene::profile::active().is_some() {
+        return crate::static_wallpaper::run_child_with_timeout(
+            command,
+            &std::sync::atomic::AtomicBool::new(false),
+            std::time::Duration::from_secs(6),
+        )
+        .is_ok()
+            && out_png.is_file();
+    }
+    let status = command.status();
     status.is_ok_and(|s| s.success()) && out_png.is_file()
 }
 
@@ -604,6 +615,9 @@ fn render_live2d_preview_thumbnail(model3_path: &Path, out_png: &Path) -> bool {
 
 #[cfg(windows)]
 fn locate_frame_tools_exe() -> Option<PathBuf> {
+    if let Some(profile) = frame_scene::profile::active() {
+        return Some(profile.worker.clone());
+    }
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
     [

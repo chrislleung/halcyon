@@ -235,8 +235,22 @@ impl MonitorSurface {
         time_sec: f32,
         cursor_norm: Option<(f32, f32)>,
     ) -> Result<()> {
+        self.render_counted(gpu, pipeline, time_sec, cursor_norm)
+            .map(|_| ())
+    }
+
+    /// True when the draw ran and presentation returned success (occlusion can skip a draw).
+    pub fn render_counted(
+        &self,
+        gpu: &GpuContext,
+        pipeline: &AnimatedColorPipeline,
+        time_sec: f32,
+        cursor_norm: Option<(f32, f32)>,
+    ) -> Result<bool> {
+        let mut submitted = false;
         self.surface
             .draw_and_present(gpu, true, |view, width, height| {
+                submitted = true;
                 let aspect = width as f32 / height.max(1) as f32;
                 let (cx, cy, active) = match cursor_norm {
                     Some((x, y)) => (x, y, 1.0),
@@ -281,7 +295,8 @@ impl MonitorSurface {
                 }
 
                 gpu.queue().submit(std::iter::once(encoder.finish()));
-            })
+            })?;
+        Ok(submitted)
     }
 }
 

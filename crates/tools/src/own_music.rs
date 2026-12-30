@@ -73,8 +73,11 @@ mod tests {
 
     #[test]
     fn the_added_music_is_one_looping_layer_at_the_given_volume() {
-        let path =
-            std::env::temp_dir().join(format!("frame-rust-music-{}.wav", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "{}-music-{}.wav",
+            frame_scene::profile::namespace(),
+            std::process::id()
+        ));
         std::fs::write(&path, b"not decoded here").unwrap();
         let file = path.to_str().unwrap();
         let layer = music_layer(&flags(&["--music", file, "--music-volume", "40"])).unwrap();

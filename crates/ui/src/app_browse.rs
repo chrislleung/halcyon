@@ -126,7 +126,7 @@ impl UiApp {
         let (sender, messages) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&cancel);
-        std::thread::spawn(move || {
+        self.tasks.spawn(move || {
             let mut sent = Instant::now();
             let report = browse::scan(&inputs, ScanLimits::default(), &cancelled, |found| {
                 if sent.elapsed() >= PROGRESS_EVERY {

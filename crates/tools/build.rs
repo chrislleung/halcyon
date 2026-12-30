@@ -12,8 +12,14 @@ fn main() {
         res.set("FileDescription", "frame-rust wallpaper worker");
         res.set("OriginalFilename", "frame-tools.exe");
         res.set("LegalCopyright", "GPL-3.0-only, frame-rust Contributors");
-        if let Err(err) = res.compile() {
+        if let Err(err) = res.compile_for("frame-tools") {
             println!("cargo:warning=winresource skipped: {err}");
+        }
+        res.set("ProductName", "Halcyon Development");
+        res.set("OriginalFilename", "halcyon-worker.exe");
+        res.set("FileDescription", "Halcyon development worker");
+        if let Err(err) = res.compile_for("halcyon-worker") {
+            println!("cargo:warning=development resource skipped: {err}");
         }
     }
 }

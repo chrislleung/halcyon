@@ -23,8 +23,10 @@ mod icons;
 pub mod instance;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod ipc;
+pub mod lifecycle;
 #[cfg(target_os = "linux")]
 mod linux;
+pub mod performance;
 pub mod protocol;
 pub mod sources;
 #[cfg(any(windows, target_os = "linux"))]
@@ -53,7 +55,7 @@ pub fn logs_dir() -> std::path::PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("frame-rust").join("logs")
+    base.join(frame_scene::profile::data_dir()).join("logs")
 }
 
 /// Returns the per-user diagnostics log directory (`$XDG_STATE_HOME/frame-rust/logs`, default
@@ -72,7 +74,7 @@ pub fn logs_dir() -> std::path::PathBuf {
             eprintln!("warning: HOME is not set; writing logs under the temporary directory");
             std::env::temp_dir()
         });
-    base.join("frame-rust").join("logs")
+    base.join(frame_scene::profile::data_dir()).join("logs")
 }
 
 #[cfg(any(windows, target_os = "linux"))]

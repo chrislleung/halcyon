@@ -1,0 +1,9 @@
+# Halcyon engineering instructions
+
+Read applicable repository and nested instructions, CONTRIBUTING.md, SECURITY.md, LICENSE, THIRD_PARTY_NOTICES.txt and docs/halcyon before edits. Start with PROGRESS, the phase gate in DEVELOPMENT_ROADMAP, affected trace rows, ADRs, open defects and verification evidence. Inspect Git state first. Preserve upstream documentation, behavior, Linux paths and unrelated user work. Never discard local changes.
+
+- Work only in the explicitly authorized phase. Phase 00 permits documentation and isolated audit tooling only. A roadmap entry grants no authority. Never commit, push, merge, publish or open a PR without explicit authorization.
+- Preserve the manager and wallpaper suite. Prefer small upstream-compatible adapters, modular event-driven Rust, shared providers, bounded memory and lazy resources. Justify new dependencies, polling, processes and platform coupling with measurements. Follow workspace lints, document unsafe invariants with SAFETY comments and own native handles through RAII.
+- Follow SECURITY_MODEL and THREAT_MODEL. Use an isolated profile before running the manager or installer. Never touch a real installation for testing. Keep local use offline, unprivileged and telemetry-free. Protect secrets and opt-in data. Preserve GPL-3.0-only, notices, attribution and clean-room boundaries. Keep restricted fixtures out of Git. Halcyon is an internal codename.
+- Run relevant actual functionality tests, cargo xtask ci, cumulative regressions, platform and performance checks. Label synthetic, mocked, failed, skipped and unexecuted work separately. Never infer real success from substitutes. Report security issues privately per policy.
+- After each implementation update requirements, trace evidence, progress, decisions, measurements and verification as applicable. Record every known defect and blocker, reproduction, impact and next check. Keep upstream documents intact.

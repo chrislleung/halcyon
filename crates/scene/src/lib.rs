@@ -11,6 +11,7 @@ pub mod linux_paths;
 pub mod material;
 pub mod music;
 pub mod particle;
+pub mod profile;
 pub mod project;
 pub mod scene;
 pub mod steam;

@@ -1,5 +1,5 @@
-//! Developer CLI utilities (desktop embedding probes, GPU swapchain
-//! benchmarks, Phase 1 animated color runner, Phase 2 video runner, and future format tools).
+// Developer CLI utilities (desktop embedding probes, GPU swapchain
+// benchmarks, Phase 1 animated color runner, Phase 2 video runner, and future format tools).
 
 #[cfg(any(windows, target_os = "linux"))]
 mod audio_owner;
@@ -86,6 +86,46 @@ fn attach_video(
 }
 
 fn main() -> ExitCode {
+    if env!("CARGO_BIN_NAME") == "halcyon-worker" {
+        // The manager opens this gate only after assigning the process to its job.
+        if env::var_os("HALCYON_MANAGED").is_some() {
+            let mut gate = [0];
+            if std::io::Read::read_exact(&mut std::io::stdin(), &mut gate).is_err() || gate != [1] {
+                return ExitCode::FAILURE;
+            }
+        }
+        #[cfg(windows)]
+        if env::var_os("HALCYON_MANAGED").as_deref() == Some(std::ffi::OsStr::new("helper"))
+            && env::args_os()
+                .nth(1)
+                .is_some_and(|arg| arg == "managed-ytdlp")
+        {
+            // Job membership is inherited at creation. The manager owns the
+            // job and the pipes, including when the external tool forks.
+            use std::os::windows::process::CommandExt;
+            let Some(tool) = frame_scene::find_external_ytdlp() else {
+                return ExitCode::FAILURE;
+            };
+            let status = std::process::Command::new(tool)
+                .args(env::args_os().skip(2))
+                .env_remove("HALCYON_MANAGED")
+                .stdin(std::process::Stdio::null())
+                .creation_flags(0x0800_0000)
+                .status();
+            return match status {
+                Ok(s) if s.success() => ExitCode::SUCCESS,
+                Ok(s) => ExitCode::from(s.code().and_then(|n| u8::try_from(n).ok()).unwrap_or(1)),
+                Err(_) => ExitCode::FAILURE,
+            };
+        }
+        if let Err(err) = frame_scene::profile::initialize() {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+        if env::args_os().any(|arg| arg == "--config" || arg == "--save") {
+            return ExitCode::FAILURE;
+        }
+    }
     std::panic::set_hook(Box::new(|info| {
         let loc = info
             .location()
@@ -272,6 +312,16 @@ pub(crate) fn install_ctrlc_flag() -> Result<Arc<AtomicBool>, String> {
         stop_handler.store(true, Ordering::Release);
     })
     .map_err(|e| format!("failed to install Ctrl-C handler: {e}"))?;
+    if env!("CARGO_BIN_NAME") == "halcyon-worker" && env::var_os("HALCYON_MANAGED").is_some() {
+        let flag = stop.clone();
+        std::thread::Builder::new()
+            .name("manager-stop".into())
+            .spawn(move || {
+                let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0]);
+                flag.store(true, Ordering::Release);
+            })
+            .map_err(|e| e.to_string())?;
+    }
     Ok(stop)
 }
 
@@ -739,7 +789,20 @@ fn cmd_run_color(args: &[String]) -> Result<(), String> {
     let pause_poll_interval = Duration::from_millis(500);
     let start = Instant::now();
     let mut last_pause_check = Instant::now();
+    let paced = cfg!(windows) && env!("CARGO_BIN_NAME") == "halcyon-worker";
+    let mut next_frame = start;
     let mut rendered_frames: u64 = 0;
+    let measure = synthetic
+        && env!("CARGO_BIN_NAME") == "halcyon-worker"
+        && args.iter().any(|v| v == "--measure");
+    let mut draws = 0u64;
+    let mut last_report = Instant::now();
+    #[cfg(windows)]
+    let mut measurement_ready = if synthetic && env!("CARGO_BIN_NAME") == "halcyon-worker" {
+        parse_str_flag(args, "--ready-event").map(str::to_owned)
+    } else {
+        None
+    };
     let mut unpainted = unpainted_monitors(&host);
     let mut stalls = present_stall::PresentStalls::default();
 
@@ -782,6 +845,14 @@ fn cmd_run_color(args: &[String]) -> Result<(), String> {
             continue;
         }
 
+        // Win32 input can wake the wait early. Service the messages, but
+        // keep the previous deadline unless a new surface needs its first frame.
+        if paced && unpainted.is_empty() && frame_start < next_frame {
+            host.wait_for_frame(next_frame.saturating_duration_since(Instant::now()));
+            continue;
+        }
+        next_frame = frame_start + frame_interval;
+
         let elapsed_sec = start.elapsed().as_secs_f32();
         #[cfg(target_os = "linux")]
         let cursor = host.sample_cursor_now().cloned();
@@ -802,12 +873,11 @@ fn cmd_run_color(args: &[String]) -> Result<(), String> {
                 }
             });
             if let Some(surface) = bundle.surfaces.get(name) {
-                let outcome = surface.render_animated_frame(
-                    &bundle.gpu,
-                    &bundle.pipeline,
-                    elapsed_sec,
-                    cursor_norm,
-                );
+                let result =
+                    surface.render_counted(&bundle.gpu, &bundle.pipeline, elapsed_sec, cursor_norm);
+                let outcome = result.map(|submitted| {
+                    draws += u64::from(submitted);
+                });
                 stalls.observe(name, &outcome);
                 match outcome {
                     Ok(()) => {
@@ -823,10 +893,28 @@ fn cmd_run_color(args: &[String]) -> Result<(), String> {
             bundle.sync_with_host(&host)?;
             unpainted = unpainted_monitors(&host);
         }
+        #[cfg(windows)]
+        if unpainted.is_empty()
+            && !host.windows().is_empty()
+            && let Some(name) = measurement_ready.take()
+        {
+            frame_desktop_host::signal_named_event(&name);
+        }
         rendered_frames += 1;
+        if measure && last_report.elapsed() >= Duration::from_secs(1) {
+            println!(
+                "delivery elapsed_us={} draws={draws} ticks={rendered_frames}",
+                start.elapsed().as_micros()
+            );
+            last_report = Instant::now();
+        }
 
         let spent = frame_start.elapsed();
-        if let Some(remaining) = frame_interval.checked_sub(spent) {
+        if paced {
+            if let Some(remaining) = frame_interval.checked_sub(spent) {
+                host.wait_for_frame(remaining);
+            }
+        } else if let Some(remaining) = frame_interval.checked_sub(spent) {
             let wait_ms = remaining.as_millis().min(u128::from(u32::MAX)) as u32;
             if wait_ms > 0 {
                 host.wait_for_events(wait_ms);
@@ -1399,7 +1487,10 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     // The manager's replay shortcut rewinds these players; a new process would blink.
     #[cfg(windows)]
     let replay = display_ov.stop_after.and_then(|_| {
-        let name = frame_desktop_host::replay_event_name(std::process::id());
+        let name = frame_desktop_host::replay_event_in(
+            frame_scene::profile::namespace(),
+            std::process::id(),
+        );
         frame_desktop_host::NamedSignal::create(&name)
     });
 

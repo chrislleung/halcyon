@@ -1558,6 +1558,33 @@
             </div>
           </div>
 
+          <div id="dev-profile" hidden>
+            <div class="settings-group-label" id="dev-profile-name"></div>
+            <details id="performance" hidden>
+              <summary>Performance and suspension</summary>
+              <p>Normal and Eco select a base profile. Automatic limits still apply. Suspension closes this window. Resume from the tray or use the shortcut.</p>
+              <div id="perf-actions"></div>
+              <label>Custom minutes <input type="number" id="perf-time" required min="1" max="525600" value="45"></label>
+              <button type="button" id="perf-timer">Suspend for this long</button>
+              <form id="perf-settings">
+                <div id="perf-fields"></div>
+                <label>Ctrl + Alt + letter (blank to disable) <input name="key" maxlength="1" pattern="[a-zA-Z]?"></label>
+                <label>Windowed games, one lowercase executable per line<textarea name="games" placeholder="game.exe"></textarea></label>
+                <label>Foreground overrides, one per line<textarea name="apps" placeholder="editor.exe=Normal"></textarea></label>
+                <p>Use Normal, Eco or Suspended. A named rule overrides game and fullscreen detection. Lock, display off and low battery suspend automatically.</p>
+                <button type="submit">Save performance settings</button>
+              </form>
+            </details>
+            <label class="win-setting-card">
+              <span class="setting-lead">
+                <span>
+                  <span id="dev-resume-label" class="setting-title">Resume saved wallpapers on launch</span>
+                  <span id="dev-resume-help" class="setting-desc">When off, saved wallpapers wait until you choose one.</span>
+                </span>
+              </span>
+              <span class="win-toggle"><input type="checkbox" id="dev-resume" aria-labelledby="dev-resume-label" aria-describedby="dev-resume-help" /><span class="win-toggle-track"></span></span>
+            </label>
+          </div>
           <div class="settings-group-label" data-i18n="settings.group.updates">Updates &amp; Diagnostics</div>
           <div class="settings-stack">
             <div class="win-setting-card">
