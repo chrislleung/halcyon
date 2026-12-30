@@ -345,6 +345,36 @@ mod tests {
     }
 
     #[test]
+    fn module_releases_native_window_and_shortcut() {
+        use crate::lifecycle::{Command, Event, Module};
+        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+        let keys = vec!["Ctrl+Alt+Shift+F22".to_string()];
+        let mut slot: Option<GlobalHotkeys> = None;
+        let mut competing = GlobalHotkeys::register_default().expect("message-only window");
+        for command in [Command::SetEnabled(false), Command::Shutdown] {
+            assert_eq!(
+                slot.dispatch(Command::SetEnabled(true), GlobalHotkeys::register_default),
+                Ok(Some(Event::Started))
+            );
+            let hotkeys = slot.as_mut().unwrap();
+            let hwnd = hotkeys.hwnd;
+            assert!(
+                hotkeys.set_custom(&keys).is_empty(),
+                "test chord unavailable"
+            );
+            assert_eq!(competing.set_custom(&keys), keys);
+            assert_eq!(
+                slot.dispatch(command, GlobalHotkeys::register_default),
+                Ok(Some(Event::Stopped))
+            );
+            // SAFETY: IsWindow queries the numeric handle without dereferencing it.
+            assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
+            assert!(competing.set_custom(&keys).is_empty());
+            competing.set_custom(&[]);
+        }
+    }
+
+    #[test]
     fn global_hotkeys_register_poll_and_drop_cleanly() {
         if let Ok(mut hk) = GlobalHotkeys::register_default() {
             assert!(hk.poll_actions().is_empty());

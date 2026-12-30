@@ -130,12 +130,12 @@ pub fn trial_root() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
-        .join("frame-rust")
+        .join(frame_scene::profile::data_dir())
         .join("cache");
     #[cfg(not(windows))]
     let base = frame_scene::linux_paths::cache_home()
         .unwrap_or_else(std::env::temp_dir)
-        .join("frame-rust");
+        .join(frame_scene::profile::data_dir());
     base.join("trial")
 }
 

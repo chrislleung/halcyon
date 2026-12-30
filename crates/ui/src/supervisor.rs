@@ -2,11 +2,10 @@
 //!
 //! Supports both single all-displays playback (`"default"`) and **independent per-monitor**
 //! workers (`\\.\DISPLAY1`, `\\.\DISPLAY2`, ...) so multi-monitor users can run different
-//! Scene, Video, Web, or Application wallpapers on each display simultaneously with 100%
-//! crash isolation and zero leaked processes.
+//! Scene, Video, Web, or Application wallpapers on each display simultaneously. Worker processes are supervised by the manager.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 #[cfg(windows)]
 use std::mem::size_of;
 #[cfg(windows)]
@@ -200,11 +199,113 @@ impl OwnedJobObject {
     }
 
     pub(crate) fn assign(&self, child: &Child) {
+        if let Err(e) = self.try_assign(child) {
+            tracing::warn!("{e}");
+        }
+    }
+
+    pub(crate) fn drain(&self) -> Result<(), String> {
+        use windows::Win32::System::JobObjects::*;
+        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: This anonymous job contains only assigned workers and their children.
+        // The output struct matches the requested accounting class.
+        unsafe {
+            TerminateJobObject(self.0, 1).map_err(|e| e.to_string())?;
+            for _ in 0..50 {
+                QueryInformationJobObject(
+                    Some(self.0),
+                    JobObjectBasicAccountingInformation,
+                    std::ptr::from_mut(&mut info).cast(),
+                    size_of_val(&info) as u32,
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+                if info.ActiveProcesses == 0 {
+                    return Ok(());
+                }
+                thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        Err("Worker job still active".into())
+    }
+    /// Development helpers speak the same one-byte startup protocol as wallpaper workers.
+    pub(crate) fn spawn_gated(&self, cmd: &mut Command, mode: &str) -> Result<Child, String> {
+        self.spawn_gated_checked(cmd, mode, || false)
+    }
+
+    pub(crate) fn spawn_gated_checked(
+        &self,
+        cmd: &mut Command,
+        mode: &str,
+        cancelled: impl FnOnce() -> bool,
+    ) -> Result<Child, String> {
+        use std::io::Write;
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .env("HALCYON_MANAGED", mode)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let ready = self.try_assign(&child).and_then(|()| {
+            if cancelled() {
+                return Err("Cancelled".into());
+            }
+            child
+                .stdin
+                .as_mut()
+                .ok_or("Missing worker pipe")?
+                .write_all(&[1])
+                .map_err(|e| e.to_string())
+        });
+        if let Err(e) = ready {
+            terminate_child(child);
+            return Err(e);
+        }
+        Ok(child)
+    }
+
+    /// External programs cannot participate in our worker pipe handshake.
+    /// Keep their primary thread suspended until the private job owns them.
+    #[cfg(test)]
+    pub(crate) fn spawn_contained(
+        &self,
+        cmd: &mut Command,
+        cancelled: impl FnOnce() -> bool,
+    ) -> Result<Child, String> {
+        use std::os::windows::process::ChildExt;
+        use windows::Win32::System::Threading::{CREATE_SUSPENDED, ResumeThread};
+
+        let child = cmd
+            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED.0)
+            .spawn()
+            .map_err(|e| format!("Could not start external helper: {e}"))?;
+        let ready = self.try_assign(&child).and_then(|()| {
+            if cancelled() {
+                return Err("Cancelled".into());
+            }
+            let primary = child.main_thread_handle();
+            // SAFETY: Child owns this thread handle for the entire call. Only
+            // release our one suspension, never resume a thread found by ID.
+            match unsafe { ResumeThread(HANDLE(primary.as_raw_handle())) } {
+                1 => Ok(()),
+                u32::MAX => Err(format!(
+                    "Cannot resume helper: {}",
+                    std::io::Error::last_os_error()
+                )),
+                count => Err(format!("Unexpected helper suspension count: {count}")),
+            }
+        });
+        if let Err(e) = ready {
+            terminate_child(child);
+            return Err(e);
+        }
+        Ok(child)
+    }
+
+    pub(crate) fn try_assign(&self, child: &Child) -> Result<(), String> {
         let proc_handle = HANDLE(child.as_raw_handle());
         // SAFETY: Both handles are valid live Win32 kernel handles.
-        unsafe {
-            let _ = AssignProcessToJobObject(self.0, proc_handle);
-        }
+        unsafe { AssignProcessToJobObject(self.0, proc_handle) }
+            .map_err(|e| format!("Cannot attach child to Windows job: {e}"))
     }
 }
 
@@ -222,8 +323,14 @@ impl Drop for OwnedJobObject {
 
 /// Manages one or more isolated background wallpaper worker processes (all-displays or per-monitor).
 pub struct WallpaperSupervisor {
+    #[cfg(windows)]
+    readers: crate::lifecycle::Tasks,
     worker_exe: PathBuf,
     job: Option<OwnedJobObject>,
+    #[cfg(windows)]
+    pub(crate) eco: bool,
+    #[cfg(windows)]
+    pub(crate) blocked: bool,
     workers: BTreeMap<String, WorkerSlot>,
     retiring: Vec<RetiringWorker>,
     completed_network_bytes: u64,
@@ -245,14 +352,42 @@ pub struct WallpaperSupervisor {
 }
 
 impl WallpaperSupervisor {
+    #[cfg(windows)]
+    fn worker_settings<'a>(
+        &self,
+        settings: &'a AppSettings,
+    ) -> Result<std::borrow::Cow<'a, AppSettings>, String> {
+        if self.blocked {
+            return Err("Wallpaper module is inactive".into());
+        }
+        if !self.eco {
+            return Ok(std::borrow::Cow::Borrowed(settings));
+        }
+        let mut reduced = settings.clone();
+        reduced.target_fps = reduced.target_fps.min(15);
+        reduced.high_perf_gpu = false;
+        reduced.music.visualizer_enabled = false;
+        Ok(std::borrow::Cow::Owned(reduced))
+    }
+
     /// Creates a new supervisor resolving the sibling `frame-tools.exe` worker binary.
     #[must_use]
     pub fn new() -> Self {
         let worker_exe = resolve_worker_executable();
-        let job = OwnedJobObject::new_kill_on_close().ok();
+        let job = if frame_scene::profile::active().is_some() {
+            None
+        } else {
+            OwnedJobObject::new_kill_on_close().ok()
+        };
         Self {
+            #[cfg(windows)]
+            readers: Default::default(),
             worker_exe,
             job,
+            #[cfg(windows)]
+            eco: false,
+            #[cfg(windows)]
+            blocked: false,
             workers: BTreeMap::new(),
             retiring: Vec::new(),
             completed_network_bytes: 0,
@@ -321,6 +456,10 @@ impl WallpaperSupervisor {
         title: Option<String>,
         settings: &AppSettings,
     ) -> Result<(), String> {
+        #[cfg(windows)]
+        if self.blocked {
+            return Err("Enable the wallpaper module to apply wallpapers".into());
+        }
         #[cfg(windows)]
         self.tidy_wallpaper_cache(monitor_key.trim(), &wallpaper_path, settings);
         let connected = connected_monitors();
@@ -731,7 +870,11 @@ impl WallpaperSupervisor {
     fn new_ready_event(&mut self) -> (Option<String>, Option<OwnedNamedEvent>) {
         let seq = self.next_event_seq;
         self.next_event_seq = self.next_event_seq.wrapping_add(1);
-        let name = format!("Local\\frame-rust-ready-{}-{seq}", std::process::id());
+        let name = format!(
+            "Local\\{}-ready-{}-{seq}",
+            frame_scene::profile::namespace(),
+            std::process::id()
+        );
         let ev = OwnedNamedEvent::create(&name);
         (ev.as_ref().map(|_| name), ev)
     }
@@ -844,6 +987,58 @@ impl WallpaperSupervisor {
     }
 
     /// Stops all active wallpaper workers and clears assignments.
+    #[cfg(windows)]
+    pub(crate) fn unload(&mut self) -> Result<(), String> {
+        self.blocked = true;
+        let sync = self.static_syncer.unload();
+        // Signal all current and retiring roots together, with one shared grace period.
+        for child in self
+            .workers
+            .values_mut()
+            .filter_map(|s| s.child.as_mut())
+            .chain(self.retiring.iter_mut().map(|r| &mut r.child))
+        {
+            child.stdin.take();
+        }
+        for _ in 0..30 {
+            if self
+                .workers
+                .values_mut()
+                .filter_map(|s| s.child.as_mut())
+                .chain(self.retiring.iter_mut().map(|r| &mut r.child))
+                .all(|c| matches!(c.try_wait(), Ok(Some(_))))
+            {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if let Some(job) = &self.job {
+            job.drain()?
+        }
+        // Job accounting can reach zero just before the root handle is signaled.
+        let deadline = Instant::now() + std::time::Duration::from_millis(500);
+        for child in self
+            .workers
+            .values()
+            .filter_map(|s| s.child.as_ref())
+            .chain(self.retiring.iter().map(|r| &r.child))
+        {
+            let ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u32;
+            // SAFETY: The slot owns this process handle for the entire wait.
+            if unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), ms) } != WAIT_OBJECT_0 {
+                return Err("Wallpaper process did not exit".into());
+            }
+        }
+        self.job = None;
+        self.stop();
+        self.ready_titles.clear();
+        if !self.readers.drain(std::time::Duration::from_millis(250)) {
+            return Err("Stream telemetry still stopping".into());
+        }
+        sync
+    }
     pub fn stop(&mut self) {
         self.terminate_all_children();
         self.workers.clear();
@@ -881,7 +1076,12 @@ impl WallpaperSupervisor {
             Ok(())
         } else {
             self.last_error = None;
-            self.start_paused_slots(settings)
+            let result = self.start_paused_slots(settings);
+            if result.is_err() && frame_scene::profile::active().is_some() {
+                self.terminate_all_children();
+                self.paused = true;
+            }
+            result
         }
     }
 
@@ -952,7 +1152,8 @@ impl WallpaperSupervisor {
     #[cfg(windows)]
     pub fn replay(&self) {
         for child in self.workers.values().filter_map(|slot| slot.child.as_ref()) {
-            frame_desktop_host::signal_named_event(&frame_desktop_host::replay_event_name(
+            frame_desktop_host::signal_named_event(&frame_desktop_host::replay_event_in(
+                frame_scene::profile::namespace(),
                 child.id(),
             ));
         }
@@ -1795,6 +1996,10 @@ impl WallpaperSupervisor {
             return Err(msg);
         }
 
+        #[cfg(windows)]
+        let effective = self.worker_settings(settings)?;
+        #[cfg(windows)]
+        let settings = effective.as_ref();
         let (effective_volume, effective_muted) = settings.effective_audio_for_path(wallpaper_path);
         let mut cmd = Command::new(&self.worker_exe);
         cmd.arg("run-wallpaper")
@@ -1887,27 +2092,69 @@ impl WallpaperSupervisor {
         #[cfg(target_os = "linux")]
         die_with_parent(&mut cmd);
 
-        let mut child = cmd.spawn().map_err(|e| {
+        #[cfg(windows)]
+        let managed = frame_scene::profile::active().is_some();
+        #[cfg(target_os = "linux")]
+        let managed = false;
+        #[cfg(windows)]
+        let result = if managed {
+            if self.job.is_none() {
+                self.job = Some(OwnedJobObject::new_kill_on_close()?)
+            }
+            self.job
+                .as_ref()
+                .ok_or("Missing worker job")?
+                .spawn_gated(&mut cmd, if self.eco { "eco" } else { "normal" })
+        } else {
+            cmd.spawn().map_err(|e| e.to_string())
+        };
+        #[cfg(target_os = "linux")]
+        let result = cmd.spawn().map_err(|e| e.to_string());
+        let mut child = result.map_err(|e| {
             let msg = format!("Failed to launch wallpaper worker: {e}");
             self.last_error = Some(msg.clone());
             msg
         })?;
+        if !managed && let Some(job) = &self.job {
+            job.assign(&child);
+        }
         let telemetry: SharedTelemetry = Arc::new(Mutex::new(None));
         if is_stream && let Some(stdout) = child.stdout.take() {
             let sink = Arc::clone(&telemetry);
-            thread::spawn(move || {
-                let reader = BufReader::new(stdout);
-                for line in reader.lines().map_while(Result::ok) {
-                    if let Some(tel) = StreamTelemetry::parse_line(&line)
+            let reader = thread::Builder::new().spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = Vec::new();
+                loop {
+                    match next_worker_line(&mut reader, &mut line) {
+                        Ok(false) => break,
+                        Err(err) => {
+                            tracing::warn!("Worker status pipe failed: {err}");
+                            break;
+                        }
+                        Ok(true) => {}
+                    }
+                    if let Ok(text) = std::str::from_utf8(&line)
+                        && let Some(tel) = StreamTelemetry::parse_line(text)
                         && let Ok(mut guard) = sink.lock()
                     {
                         *guard = Some(tel);
                     }
                 }
             });
-        }
-        if let Some(job) = &self.job {
-            job.assign(&child);
+            match reader {
+                Ok(handle) => {
+                    #[cfg(windows)]
+                    if managed {
+                        self.readers.track(handle);
+                    }
+                    #[cfg(target_os = "linux")]
+                    drop(handle);
+                }
+                Err(err) => {
+                    terminate_child(child);
+                    return Err(format!("Could not start worker status reader: {err}"));
+                }
+            }
         }
         Ok((child, telemetry))
     }
@@ -1963,6 +2210,22 @@ fn is_primary_monitor_key(monitor_key: &str) -> bool {
     primary_monitor_key().is_some_and(|pk| pk.eq_ignore_ascii_case(monitor_key))
 }
 
+// Drain oversized records without allocating the entire line or treating a
+// suffix as a new message. A normal stream status record is under 1 KiB.
+fn next_worker_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> std::io::Result<bool> {
+    const LIMIT: u64 = 64 * 1024;
+    loop {
+        line.clear();
+        let n = reader.by_ref().take(LIMIT + 1).read_until(b'\n', line)?;
+        if n as u64 <= LIMIT {
+            return Ok(n != 0);
+        }
+        if !line.ends_with(b"\n") {
+            reader.skip_until(b'\n')?;
+        }
+    }
+}
+
 fn worker_stderr_log_path() -> PathBuf {
     crate::logs_dir().join("worker-last.log")
 }
@@ -1989,7 +2252,12 @@ fn display_args(monitor_key: &str) -> Vec<&str> {
 }
 
 fn read_last_worker_error_line() -> Option<String> {
-    let text = std::fs::read_to_string(worker_stderr_log_path()).ok()?;
+    let mut file = std::fs::File::open(worker_stderr_log_path()).ok()?;
+    let start = file.metadata().ok()?.len().saturating_sub(65536);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut tail = Vec::new();
+    file.take(65536).read_to_end(&mut tail).ok()?;
+    let text = String::from_utf8_lossy(&tail);
     text.lines()
         .rev()
         .map(str::trim)
@@ -2021,9 +2289,26 @@ fn terminate_slot(slot: &mut WorkerSlot) {
 
 /// Stops a worker and reaps it.
 #[cfg(windows)]
-fn terminate_child(mut child: Child) {
-    let _ = child.kill();
-    let _ = child.wait();
+pub(crate) fn terminate_child(mut child: Child) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    if let Err(err) = child.kill() {
+        tracing::warn!("Could not stop wallpaper worker {}: {err}", child.id());
+        // SAFETY: Child owns the process handle. Avoid an indefinite wait on a failed kill.
+        if unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 5000) } != WAIT_OBJECT_0 {
+            tracing::error!("Worker {} did not confirm exit", child.id());
+            return;
+        }
+    }
+    // SAFETY: The live Child owns the handle during the bounded termination wait.
+    if unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 1000) } != WAIT_OBJECT_0 {
+        tracing::error!("Worker termination timed out");
+        return;
+    }
+    if let Err(err) = child.wait() {
+        tracing::warn!("Could not reap wallpaper worker: {err}");
+    }
 }
 
 #[cfg(windows)]
@@ -2040,7 +2325,11 @@ impl WorkerSlot {
 /// returns their folder. `None` when there is nothing to show.
 #[cfg(windows)]
 fn keep_pictures<'a>(slots: impl Iterator<Item = &'a WorkerSlot>) -> Option<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("frame-rust-transition-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "{}-transition-{}",
+        frame_scene::profile::namespace(),
+        std::process::id()
+    ));
     let mut kept = false;
     for child in slots.filter_map(|slot| slot.child.as_ref()) {
         for picture in frame_desktop_host::transition::capture_wallpaper_windows(child.id()) {
@@ -2114,6 +2403,9 @@ impl Drop for WallpaperSupervisor {
 #[cfg(windows)]
 #[must_use]
 pub fn resolve_worker_executable() -> PathBuf {
+    if let Some(profile) = frame_scene::profile::active() {
+        return profile.worker.clone();
+    }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
@@ -2155,6 +2447,83 @@ pub fn resolve_worker_executable() -> PathBuf {
     crate::linux::process::resolve_worker_executable()
 }
 
+#[cfg(all(windows, test))]
+impl WallpaperSupervisor {
+    pub(crate) fn measure_color(&mut self, settings: &AppSettings, n: usize, start: Instant) {
+        assert!(!self.blocked && self.workers.is_empty());
+        let mode = if self.eco { "Eco" } else { "Normal" };
+        let worker = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("halcyon-worker.exe");
+        let name = format!("Local\\halcyon-measure-{}-{n}", std::process::id());
+        let event = OwnedNamedEvent::create(&name).unwrap();
+        let fps = self
+            .worker_settings(settings)
+            .unwrap()
+            .target_fps
+            .to_string();
+        let job = OwnedJobObject::new_kill_on_close().unwrap();
+        let mut cmd = Command::new(&worker);
+        cmd.args([
+            "run-color",
+            "--synthetic",
+            "--measure",
+            "--seconds",
+            "30",
+            "--fps",
+            &fps,
+            "--ready-event",
+            &name,
+        ])
+        .creation_flags(CREATE_NO_WINDOW);
+        let child = job
+            .spawn_gated(&mut cmd, if self.eco { "eco" } else { "normal" })
+            .unwrap();
+        println!(
+            "cycle={n} mode={mode:?} child={} dispatch_us={}",
+            child.id(),
+            start.elapsed().as_micros()
+        );
+        // SAFETY: This test owns the event until the end of the cycle.
+        let signal = unsafe { WaitForSingleObject(event.0, 10000) };
+        assert_eq!(signal, WAIT_OBJECT_0);
+        println!("first_render_us={}", start.elapsed().as_micros());
+
+        self.job = Some(job);
+        self.workers.insert(
+            "default".into(),
+            WorkerSlot {
+                monitor_key: "default".into(),
+                wallpaper_path: PathBuf::new(),
+                title: String::new(),
+                child: Some(child),
+                telemetry: Arc::default(),
+                quiet: false,
+                ready_event: None,
+                ready_signaled: false,
+                announce_ready: false,
+            },
+        );
+    }
+
+    pub(crate) fn check_color(&mut self) {
+        assert!(
+            self.workers
+                .get_mut("default")
+                .unwrap()
+                .child
+                .as_mut()
+                .unwrap()
+                .try_wait()
+                .unwrap()
+                .is_none()
+        );
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2176,6 +2545,19 @@ mod tests {
             shorten_error_line(&cyrillic),
             format!("{}…", "ы".repeat(78))
         );
+    }
+
+    #[test]
+    fn oversized_worker_lines_are_discarded_and_resynchronized() {
+        let mut input = vec![b'x'; 200_000];
+        input.extend_from_slice(b"\nnext\nlast");
+        let mut reader = std::io::Cursor::new(input);
+        let mut line = Vec::new();
+        assert!(next_worker_line(&mut reader, &mut line).unwrap());
+        assert_eq!(line, b"next\n");
+        assert!(next_worker_line(&mut reader, &mut line).unwrap());
+        assert_eq!(line, b"last");
+        assert!(!next_worker_line(&mut reader, &mut line).unwrap());
     }
 
     #[test]
@@ -2205,6 +2587,397 @@ mod tests {
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .expect("spawn idle child")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_restore_is_reclaimable_and_retryable() {
+        let mut sup = WallpaperSupervisor::new();
+        sup.worker_exe = PathBuf::new();
+        let mut snapshot = Snapshot {
+            slots: vec![Slot {
+                key: "default".into(),
+                path: PathBuf::from("missing"),
+                title: "test".into(),
+            }],
+            ..Default::default()
+        };
+        let settings = AppSettings::default();
+        let connected = BTreeSet::from(["display".into()]);
+        assert!(
+            sup.restore_with_monitors(&snapshot, &settings, &connected)
+                .is_err()
+        );
+        sup.unload().unwrap();
+        assert!(sup.workers.is_empty() && sup.retiring.is_empty() && sup.job.is_none());
+        sup.blocked = false;
+        snapshot.paused = true;
+        sup.restore_with_monitors(&snapshot, &settings, &connected)
+            .unwrap();
+        assert!(sup.is_paused());
+        assert_eq!(sup.workers.len(), 1);
+        sup.unload().unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    fn partial_layout_failure_drains_before_retry_on_remaining_display() {
+        let mut sup = WallpaperSupervisor::new();
+        sup.worker_exe = PathBuf::new();
+        let mut snapshot = Snapshot {
+            slots: ["a", "b"]
+                .map(|key| Slot {
+                    key: key.into(),
+                    path: PathBuf::from(key),
+                    title: key.into(),
+                })
+                .into(),
+            ..Default::default()
+        };
+        let settings = AppSettings::default();
+        for _ in 0..3 {
+            sup.blocked = false;
+            let job = OwnedJobObject::new_kill_on_close().unwrap();
+            let child = idle_child();
+            job.try_assign(&child).unwrap();
+            sup.job = Some(job);
+            sup.workers.insert(
+                "a".into(),
+                WorkerSlot {
+                    monitor_key: "a".into(),
+                    wallpaper_path: "a".into(),
+                    title: "a".into(),
+                    child: Some(child),
+                    telemetry: Arc::default(),
+                    quiet: false,
+                    ready_event: None,
+                    ready_signaled: true,
+                    announce_ready: false,
+                },
+            );
+            assert!(
+                sup.restore_with_monitors(
+                    &snapshot,
+                    &settings,
+                    &BTreeSet::from(["a".into(), "b".into()])
+                )
+                .is_err()
+            );
+            assert_eq!(sup.workers.len(), 1);
+            sup.unload().unwrap();
+            assert!(sup.workers.is_empty() && sup.retiring.is_empty() && sup.job.is_none());
+        }
+        snapshot.paused = true;
+        sup.blocked = false;
+        sup.restore_with_monitors(&snapshot, &settings, &BTreeSet::from(["a".into()]))
+            .unwrap();
+        assert!(sup.workers.contains_key("a") && !sup.workers.contains_key("b"));
+        sup.unload().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn contained_helper_cancels_before_first_instruction() {
+        let job = OwnedJobObject::new_kill_on_close().unwrap();
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/D", "/Q", "/C", "exit 0"]);
+        let error = job.spawn_contained(&mut cmd, || true).unwrap_err();
+        assert_eq!(error, "Cancelled");
+        job.drain().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn contained_helper_owns_immediate_descendant() {
+        use windows::Win32::System::JobObjects::*;
+        let job = OwnedJobObject::new_kill_on_close().unwrap();
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/D", "/Q", "/C", "ping -n 15 127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = job.spawn_contained(&mut cmd, || false).unwrap();
+        let start = Instant::now();
+        loop {
+            let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+            // SAFETY: The live job owns both processes. The buffer matches the class.
+            unsafe {
+                QueryInformationJobObject(
+                    Some(job.0),
+                    JobObjectBasicAccountingInformation,
+                    std::ptr::from_mut(&mut info).cast(),
+                    size_of_val(&info) as u32,
+                    None,
+                )
+                .unwrap();
+            }
+            if info.ActiveProcesses == 2 {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(10));
+        }
+        job.drain().unwrap();
+        assert_eq!(
+            // SAFETY: The child owns the process handle until after this wait.
+            unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 1000) },
+            WAIT_OBJECT_0
+        );
+        assert!(child.try_wait().unwrap().is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unload_drains_owned_tree_only() {
+        use std::io::{BufRead, Write};
+        let mut unrelated = idle_child();
+        let mut sup = WallpaperSupervisor::new();
+        let job = sup.job.as_ref().unwrap();
+        let mut root = Command::new("cmd.exe")
+            .args(["/D", "/Q"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        job.try_assign(&root).unwrap();
+        writeln!(
+            root.stdin.as_mut().unwrap(),
+            "start /B ping -n 60 127.0.0.1 >nul && echo TREE-READY"
+        )
+        .unwrap();
+        let output = std::io::BufReader::new(root.stdout.take().unwrap());
+        assert!(
+            output
+                .lines()
+                .map_while(Result::ok)
+                .any(|l| l.contains("TREE-READY"))
+        );
+        let mut info =
+            windows::Win32::System::JobObjects::JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: The test holds the job and provides its complete accounting output.
+        unsafe {
+            use windows::Win32::System::JobObjects::*;
+            QueryInformationJobObject(
+                Some(job.0),
+                JobObjectBasicAccountingInformation,
+                std::ptr::from_mut(&mut info).cast(),
+                size_of_val(&info) as u32,
+                None,
+            )
+            .unwrap();
+        }
+        assert!(info.ActiveProcesses >= 2);
+        sup.unload().unwrap();
+        let alive = unrelated.try_wait().unwrap().is_none();
+        terminate_child(unrelated);
+        assert!(alive);
+        // SAFETY: The test keeps the root process handle open through the wait.
+        let signaled = unsafe { WaitForSingleObject(HANDLE(root.as_raw_handle()), 1000) };
+        assert_eq!(signaled, WAIT_OBJECT_0);
+        assert!(root.try_wait().unwrap().is_some());
+        sup.unload().unwrap();
+        assert!(sup.job.is_none() && sup.blocked && sup.workers.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn eco_preserves_preferences_and_respects_lower_caps() {
+        let mut sup = WallpaperSupervisor::new();
+        let mut settings = AppSettings {
+            target_fps: 60,
+            high_perf_gpu: true,
+            ..Default::default()
+        };
+        settings.music.visualizer_enabled = true;
+        sup.eco = true;
+        let reduced = sup.worker_settings(&settings).unwrap();
+        assert_eq!(reduced.target_fps, 15);
+        assert!(!reduced.music.visualizer_enabled && !reduced.high_perf_gpu);
+        assert!(settings.high_perf_gpu && settings.music.visualizer_enabled);
+        assert_eq!(settings.target_fps, 60);
+        settings.target_fps = 8;
+        assert_eq!(sup.worker_settings(&settings).unwrap().target_fps, 8);
+        sup.unload().unwrap();
+        assert!(sup.worker_settings(&settings).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "isolated synthetic worker and external performance counters"]
+    fn control_measurement() {
+        use crate::performance::{Command as Action, Facts, Mode, Policy, native::*};
+        let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+        assert_eq!(
+            base.parent(),
+            Some(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .ancestors()
+                    .nth(2)
+                    .unwrap()
+                    .join("target")
+                    .as_path()
+            )
+        );
+        assert!(
+            base.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("p02-")
+        );
+        assert_eq!(std::env::var_os("APPDATA").unwrap(), base.as_os_str());
+        let profile = frame_scene::profile::initialize().unwrap();
+        let guard = crate::instance::SingleInstanceGuard::acquire()
+            .unwrap()
+            .unwrap();
+        let settings = profile.open().unwrap().0;
+        let mut policy = Policy::default();
+        let mut facts = Facts::default();
+        let mut sup = WallpaperSupervisor::new();
+        let worker = PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").unwrap())
+            .join("debug/halcyon-worker.exe");
+        let mut tray = frame_desktop_host::SystemTrayIcon::new_with_ui(
+            "Halcyon isolated component measurement",
+        )
+        .unwrap();
+        tray.enable_controls();
+        for n in 0..3 {
+            let name = format!("Local\\halcyon-measure-{}-{n}", std::process::id());
+            let event = OwnedNamedEvent::create(&name).unwrap();
+            let start = Instant::now();
+            let action = match n {
+                0 => Action::Normal,
+                1 => Action::Eco,
+                _ => Action::Normal,
+            };
+            policy.command(action, now()).unwrap();
+            let mut sampler = Sampler::default();
+            sampler.sample(&mut facts, &policy.settings);
+            let mode = policy.evaluate(now(), &facts);
+            println!(
+                "requested={:?} fullscreen={} battery={} saver={} energy={} cpu={:?} gpu={:?} ram={:?}",
+                policy.settings.base,
+                facts.fullscreen,
+                facts.battery,
+                facts.saver,
+                facts.energy_saver,
+                facts.cpu,
+                facts.gpu,
+                facts.ram_mb
+            );
+            assert_ne!(mode, Mode::Suspended);
+            sup.blocked = false;
+            sup.eco = mode == Mode::Eco;
+            let fps = sup
+                .worker_settings(&settings)
+                .unwrap()
+                .target_fps
+                .to_string();
+            let job = OwnedJobObject::new_kill_on_close().unwrap();
+            let mut cmd = Command::new(&worker);
+            cmd.args([
+                "run-color",
+                "--synthetic",
+                "--seconds",
+                "30",
+                "--fps",
+                &fps,
+                "--ready-event",
+                &name,
+            ])
+            .creation_flags(CREATE_NO_WINDOW);
+            let child = job
+                .spawn_gated(&mut cmd, if sup.eco { "eco" } else { "normal" })
+                .unwrap();
+            println!(
+                "cycle={n} mode={mode:?} child={} dispatch_us={}",
+                child.id(),
+                start.elapsed().as_micros()
+            );
+            // SAFETY: This test owns the event until the end of the cycle.
+            let signal = unsafe { WaitForSingleObject(event.0, 10000) };
+            assert_eq!(signal, WAIT_OBJECT_0);
+            println!("first_render_us={}", start.elapsed().as_micros());
+            let gpu = measure_gpu(child.id());
+            sup.job = Some(job);
+            sup.workers.insert(
+                "default".into(),
+                WorkerSlot {
+                    monitor_key: "default".into(),
+                    wallpaper_path: PathBuf::new(),
+                    title: String::new(),
+                    child: Some(child),
+                    telemetry: Arc::default(),
+                    quiet: false,
+                    ready_event: None,
+                    ready_signaled: false,
+                    announce_ready: false,
+                },
+            );
+            for _ in 0..3 {
+                thread::sleep(std::time::Duration::from_secs(2));
+                sampler.sample(&mut facts, &policy.settings);
+                println!("tree_gpu_pct={:?}", gpu());
+            }
+            drop(gpu);
+            assert!(
+                sup.workers
+                    .get_mut("default")
+                    .unwrap()
+                    .child
+                    .as_mut()
+                    .unwrap()
+                    .try_wait()
+                    .unwrap()
+                    .is_none()
+            );
+            println!(
+                "cpu={:?} gpu={:?} ram={:?}",
+                facts.cpu, facts.gpu, facts.ram_mb
+            );
+            sampler.disconnect();
+            policy
+                .command(Action::Suspend { minutes: None }, now())
+                .unwrap();
+            assert_eq!(policy.evaluate(now(), &facts), Mode::Suspended);
+            let stop = Instant::now();
+            sup.unload().unwrap();
+            while !sampler.drained() && stop.elapsed().as_secs() < 2 {
+                thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(sampler.drained());
+            drop(event);
+            println!(
+                "suspended cycle={n} unload_us={}",
+                stop.elapsed().as_micros()
+            );
+            let sleep = Instant::now();
+            while sleep.elapsed().as_secs() < 20 {
+                crate::window::pump_thread_messages();
+                let _ = tray.poll_commands();
+                let ms = 20000u128.saturating_sub(sleep.elapsed().as_millis()) as u32;
+                crate::window::wait_for_ui_messages_or_event(ms, Some(guard.activate_event()));
+            }
+            std::hint::black_box((&settings, &sup, &policy));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn closing_job_stops_assigned_process() {
+        let job = OwnedJobObject::new_kill_on_close().unwrap();
+        let mut child = idle_child();
+        if let Err(error) = job.try_assign(&child) {
+            terminate_child(child);
+            panic!("{error}");
+        }
+        assert!(child.try_wait().unwrap().is_none());
+        drop(job);
+        // SAFETY: Child owns this process handle throughout the bounded wait.
+        let result = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), 5000) };
+        if result != WAIT_OBJECT_0 {
+            terminate_child(child);
+            panic!("Child did not exit after job closure");
+        }
+        assert!(child.try_wait().unwrap().is_some());
     }
 
     /// Supervisor with a replacement running and an old worker retiring on each of `keys`.

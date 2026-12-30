@@ -459,6 +459,13 @@ fn yes() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppSettings {
+    /// Development envelope fields are never part of Frame's settings format.
+    #[serde(skip)]
+    pub resume_on_launch: bool,
+    #[serde(skip)]
+    pub profile_extensions: serde_json::Map<String, Value>,
+    #[serde(skip)]
+    pub wallpaper_extensions: serde_json::Map<String, Value>,
     /// Schema version for forward migrations.
     pub version: u32,
     /// UI language code (`"auto"` on first launch, then `"en"`, `"zh-CN"`, `"tr"`, `"es"`, `"ar"`, `"fa"`, or `"ru"`).
@@ -625,6 +632,9 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            resume_on_launch: false,
+            profile_extensions: Default::default(),
+            wallpaper_extensions: Default::default(),
             version: SETTINGS_SCHEMA_VERSION,
             language: "auto".to_string(),
             quality_preset: "high".to_string(),
@@ -700,6 +710,9 @@ impl AppSettings {
     #[must_use]
     #[cfg(not(target_os = "linux"))]
     pub fn default_path() -> PathBuf {
+        if let Some(p) = crate::profile::active() {
+            return p.settings();
+        }
         if let Ok(appdata) = std::env::var("APPDATA")
             && !appdata.trim().is_empty()
         {
@@ -720,6 +733,20 @@ impl AppSettings {
 
     /// Loads settings from `path`, returning [`Self::default`] if the file does not exist yet.
     pub fn load_or_default(path: &Path) -> Result<Self, String> {
+        if let Some(p) = crate::profile::active() {
+            if path != p.settings() {
+                return Err("Settings path outside active profile".into());
+            }
+            let mut s = p.read()?;
+            if std::env::var_os("HALCYON_MANAGED").as_deref() == Some(std::ffi::OsStr::new("eco")) {
+                s.target_fps = s.target_fps.min(15);
+                s.quality_preset = "low".into();
+                s.shadow_quality = "off".into();
+                s.render_scale_percent = s.render_scale_percent.min(65);
+                s.high_perf_gpu = false;
+            }
+            return Ok(s);
+        }
         if !path.is_file() {
             return Ok(Self::default());
         }
@@ -738,6 +765,12 @@ impl AppSettings {
     /// A file that cannot be read, or cannot be moved aside, is left untouched and is an
     /// error.
     pub fn load_or_recover(path: &Path) -> Result<(Self, Option<PathBuf>), String> {
+        if let Some(p) = crate::profile::active() {
+            if path != p.settings() {
+                return Err("Settings path outside active profile".into());
+            }
+            return p.open();
+        }
         if !path.is_file() {
             return Ok((Self::default(), None));
         }
@@ -770,6 +803,12 @@ impl AppSettings {
 
     /// Saves settings atomically (`write .tmp` -> `rename`) so a crash never leaves half-written JSON.
     pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(p) = crate::profile::active() {
+            if path != p.settings() {
+                return Err("Settings path outside active profile".into());
+            }
+            return p.save(self);
+        }
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -1260,7 +1299,7 @@ fn normalize_alignment(raw: &str) -> String {
 }
 
 /// First of `<path>.bad`, `<path>.bad.1`, ... that nothing exists at.
-fn unused_backup_path(path: &Path) -> PathBuf {
+pub(crate) fn unused_backup_path(path: &Path) -> PathBuf {
     let mut base = path.as_os_str().to_os_string();
     base.push(".bad");
     let mut candidate = PathBuf::from(&base);

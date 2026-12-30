@@ -156,8 +156,12 @@ pub fn missing_ytdlp_message() -> &'static str {
 /// Probes whether external `yt-dlp`, optional `ffmpeg`, and `libmpv-2.dll` are available.
 #[must_use]
 pub fn check_ytdlp_status() -> YouTubeToolStatus {
+    check_status_until(None)
+}
+
+pub(crate) fn check_status_until(cancel: Option<&Arc<AtomicBool>>) -> YouTubeToolStatus {
     let ffmpeg_installed = find_external_ffmpeg().is_some();
-    let libmpv_available = probe_libmpv_available();
+    let libmpv_available = probe_libmpv_available(cancel);
     let Some(ytdlp_path) = find_external_ytdlp() else {
         return YouTubeToolStatus {
             ytdlp_installed: false,
@@ -171,7 +175,7 @@ pub fn check_ytdlp_status() -> YouTubeToolStatus {
 
     let mut cmd = base_ytdlp_command(&ytdlp_path, None);
     cmd.arg("--ignore-config").arg("--version");
-    let version = run_command_captured(cmd, VERSION_TIMEOUT, None, MAX_STDERR_BYTES)
+    let version = run_command_captured(cmd, VERSION_TIMEOUT, cancel, MAX_STDERR_BYTES)
         .ok()
         .and_then(|(code, out, _)| {
             if code == 0 {
@@ -226,7 +230,7 @@ fn is_outdated_ytdlp(version: &str, today: i64) -> bool {
 
 /// Checks `libmpv-2.dll` availability via `frame-tools probe-libmpv` so `frame-ui` never
 /// duplicates DLL search paths.
-fn probe_libmpv_available() -> bool {
+fn probe_libmpv_available(cancel: Option<&Arc<AtomicBool>>) -> bool {
     let worker = resolve_worker_executable();
     if !worker.is_file() {
         return false;
@@ -237,7 +241,7 @@ fn probe_libmpv_available() -> bool {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .arg("probe-libmpv");
-    run_command_captured(cmd, Duration::from_secs(5), None, 4096)
+    run_command_captured(cmd, Duration::from_secs(5), cancel, 4096)
         .is_ok_and(|(code, _, _)| code == 0)
 }
 
@@ -264,7 +268,7 @@ pub fn save_youtube_stream_wallpaper(
     let mut title_out = format!("YouTube ({vid})");
 
     let res = (|| -> Result<PathBuf, String> {
-        if !probe_libmpv_available() {
+        if !probe_libmpv_available(Some(cancel)) {
             #[cfg(target_os = "linux")]
             return Err(
                 "Direct YouTube streaming requires libmpv.so.2 (not found). Install your distribution's libmpv package, or click Download & Save for smaller videos."
@@ -623,6 +627,19 @@ pub fn set_proxy(value: &str) {
 }
 
 fn base_ytdlp_command(ytdlp_path: &Path, work_dir: Option<&Path>) -> Command {
+    #[cfg(windows)]
+    let mut cmd = if let Some(profile) = frame_scene::profile::active() {
+        // Spawn external code only from an already contained worker. Keep the
+        // manager's resolved path even if the download working directory differs.
+        let mut relay = Command::new(&profile.worker);
+        relay
+            .arg("managed-ytdlp")
+            .env("FRAME_YTDLP_PATH", ytdlp_path);
+        relay
+    } else {
+        Command::new(ytdlp_path)
+    };
+    #[cfg(target_os = "linux")]
     let mut cmd = Command::new(ytdlp_path);
     let proxy = PROXY
         .read()
@@ -681,26 +698,78 @@ fn fetch_metadata_json(
     serde_json::from_slice(&stdout).map_err(|e| format!("Failed to read yt-dlp metadata: {e}"))
 }
 
+fn launch_helper(
+    cmd: &mut Command,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<(std::process::Child, Option<OwnedJobObject>), String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err("Cancelled".into());
+    }
+    #[cfg(windows)]
+    if frame_scene::profile::active().is_some() {
+        let job = OwnedJobObject::new_kill_on_close()?;
+        let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+        let child = if cmd.get_program() == resolve_worker_executable().as_os_str() {
+            job.spawn_gated_checked(cmd, "helper", cancelled)?
+        } else {
+            // The old direct cmd.exe fixture still exercises suspended creation.
+            #[cfg(test)]
+            {
+                job.spawn_contained(cmd, cancelled)?
+            }
+            #[cfg(not(test))]
+            {
+                return Err("Unmanaged helper rejected".into());
+            }
+        };
+        return Ok((child, Some(job)));
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start yt-dlp: {e}"))?;
+    let job = OwnedJobObject::new_kill_on_close()
+        .inspect(|j| j.assign(&child))
+        .map_err(|e| tracing::warn!("failed to create yt-dlp job object: {e}"))
+        .ok();
+    Ok((child, job))
+}
+
+/// Stop the whole helper tree before joining readers. Descendants can
+/// otherwise hold inherited pipe writers open after the root disappears.
+fn finish_helper(
+    mut child: std::process::Child,
+    job: Option<OwnedJobObject>,
+    abort: bool,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    if frame_scene::profile::active().is_some() {
+        let drained = job
+            .as_ref()
+            .ok_or_else(|| "Missing helper job".to_string())
+            .and_then(OwnedJobObject::drain);
+        drop(job);
+        if abort {
+            crate::supervisor::terminate_child(child);
+        }
+        return drained;
+    }
+    if abort {
+        let _ = child.kill();
+    }
+    drop(job);
+    if abort {
+        let _ = child.wait();
+    }
+    Ok(())
+}
+
 fn run_command_captured(
     mut cmd: Command,
     timeout: Duration,
     cancel: Option<&Arc<AtomicBool>>,
     max_stdout: usize,
 ) -> Result<(i32, Vec<u8>, Vec<u8>), String> {
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to start yt-dlp: {e}"))?;
-    let job = match OwnedJobObject::new_kill_on_close() {
-        Ok(j) => {
-            j.assign(&child);
-            Some(j)
-        }
-        Err(err) => {
-            tracing::warn!("failed to create yt-dlp job object: {err}");
-            None
-        }
-    };
-
+    let (mut child, job) = launch_helper(&mut cmd, cancel)?;
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
@@ -712,39 +781,29 @@ fn run_command_captured(
         if let Some(c) = cancel
             && c.load(Ordering::Acquire)
         {
-            let _ = child.kill();
-            // Drop job BEFORE joining pipe readers so KILL_ON_JOB_CLOSE terminates any
-            // PyInstaller child Python / ffmpeg processes holding stdout/stderr open.
-            drop(job);
-            let _ = child.wait();
-            let _ = out_handle.join();
-            let _ = err_handle.join();
-            return Err("Cancelled.".to_string());
+            break Err("Cancelled.".to_string());
         }
         if started.elapsed() >= timeout {
-            let _ = child.kill();
-            drop(job);
-            let _ = child.wait();
-            let _ = out_handle.join();
-            let _ = err_handle.join();
-            return Err("yt-dlp timed out. Check your connection and retry.".to_string());
+            break Err("yt-dlp timed out. Check your connection and retry.".to_string());
         }
         match child.try_wait() {
-            Ok(Some(status)) => break status.code().unwrap_or(-1),
+            Ok(Some(status)) => break Ok(status.code().unwrap_or(-1)),
             Ok(None) => thread::sleep(Duration::from_millis(40)),
             Err(e) => {
-                let _ = child.kill();
-                drop(job);
-                let _ = child.wait();
-                return Err(format!("Failed waiting for yt-dlp: {e}"));
+                break Err(format!("Failed waiting for yt-dlp: {e}"));
             }
         }
     };
 
-    drop(job);
-    let stdout = out_handle.join().unwrap_or_default();
-    let stderr = err_handle.join().unwrap_or_default();
-    Ok((exit_code, stdout, stderr))
+    let cleanup = finish_helper(child, job, exit_code.is_err());
+    let stdout = out_handle.join();
+    let stderr = err_handle.join();
+    cleanup?;
+    Ok((
+        exit_code?,
+        stdout.map_err(|_| "Helper output reader failed")?,
+        stderr.map_err(|_| "Helper diagnostic reader failed")?,
+    ))
 }
 
 fn run_ytdlp_download<F>(
@@ -756,20 +815,7 @@ fn run_ytdlp_download<F>(
 where
     F: FnMut(YouTubeDownloadProgress),
 {
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to start yt-dlp: {e}"))?;
-    let job = match OwnedJobObject::new_kill_on_close() {
-        Ok(j) => {
-            j.assign(&child);
-            Some(j)
-        }
-        Err(err) => {
-            tracing::warn!("failed to create yt-dlp job object: {err}");
-            None
-        }
-    };
-
+    let (mut child, job) = launch_helper(&mut cmd, Some(cancel))?;
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let (tx, rx) = mpsc::channel::<YouTubeDownloadProgress>();
@@ -804,41 +850,30 @@ where
             on_progress(p);
         }
         if cancel.load(Ordering::Acquire) {
-            let _ = child.kill();
-            // Drop job BEFORE joining pipe readers so KILL_ON_JOB_CLOSE terminates any
-            // PyInstaller child Python / ffmpeg processes holding stdout/stderr open.
-            drop(job);
-            let _ = child.wait();
-            let _ = out_handle.join();
-            let _ = err_handle.join();
-            return Err("Download cancelled.".to_string());
+            break Err("Download cancelled.".to_string());
         }
         if started.elapsed() >= DOWNLOAD_TIMEOUT {
-            let _ = child.kill();
-            drop(job);
-            let _ = child.wait();
-            let _ = out_handle.join();
-            let _ = err_handle.join();
-            return Err("Download timed out.".to_string());
+            break Err("Download timed out.".to_string());
         }
         match child.try_wait() {
-            Ok(Some(status)) => break status.code().unwrap_or(-1),
+            Ok(Some(status)) => break Ok(status.code().unwrap_or(-1)),
             Ok(None) => thread::sleep(Duration::from_millis(50)),
             Err(e) => {
-                let _ = child.kill();
-                drop(job);
-                let _ = child.wait();
-                return Err(format!("Failed waiting for yt-dlp: {e}"));
+                break Err(format!("Failed waiting for yt-dlp: {e}"));
             }
         }
     };
 
-    drop(job);
-    let _ = out_handle.join();
+    let cleanup = finish_helper(child, job, exit_code.is_err());
+    let output = out_handle.join();
+    let stderr = err_handle.join();
+    cleanup?;
+    let exit_code = exit_code?;
+    output.map_err(|_| "Download output reader failed")?;
     while let Ok(p) = rx.try_recv() {
         on_progress(p);
     }
-    let stderr = err_handle.join().unwrap_or_default();
+    let stderr = stderr.map_err(|_| "Download diagnostic reader failed")?;
     if exit_code != 0 {
         return Err(summarize_ytdlp_error(&String::from_utf8_lossy(&stderr)));
     }
@@ -1067,6 +1102,73 @@ fn sanitize_text(raw: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn isolated_external_helper_capture_and_timeout() {
+        const MARKER: &str = "HALCYON_TEST_CAPTURE_CHILD";
+        if std::env::var_os(MARKER).is_none() {
+            let dir = std::env::temp_dir().join(format!(
+                "halcyon-helper-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir(&dir).unwrap();
+            let result = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "youtube::tests::isolated_external_helper_capture_and_timeout",
+                    "--nocapture",
+                ])
+                .env(MARKER, "1")
+                .env("HALCYON_PROFILE", "helper-test")
+                .env("LOCALAPPDATA", &dir)
+                .env("APPDATA", &dir)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .unwrap();
+            fs::remove_dir(dir.join("halcyon-dev-helper-test")).unwrap();
+            fs::remove_dir(&dir).unwrap();
+            assert!(result.status.success(), "{result:?}");
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(stdout.contains("helper-check-ms="), "{result:?}");
+            println!("{stdout}");
+            return;
+        }
+        frame_scene::profile::initialize().unwrap();
+        let command = |line: &str| {
+            let mut cmd = Command::new("cmd.exe");
+            cmd.args(["/D", "/Q", "/C", line])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            cmd
+        };
+        let start = Instant::now();
+        let (code, data, _) =
+            run_command_captured(command("echo CAPTURE"), Duration::from_secs(5), None, 32)
+                .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(data, b"CAPTURE\r\n");
+        let captured = start.elapsed();
+        let error = run_command_captured(
+            command("ping -n 15 127.0.0.1"),
+            Duration::from_millis(150),
+            None,
+            32,
+        )
+        .unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(8));
+        println!(
+            "helper-check-ms={} timeout-ms={}",
+            captured.as_millis(),
+            (start.elapsed() - captured).as_millis()
+        );
+    }
+
     #[test]
     fn tells_an_old_ytdlp_by_its_date() {
         // 2026-12-24 is day 20811 since 1970.

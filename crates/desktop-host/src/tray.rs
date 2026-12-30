@@ -81,7 +81,40 @@ struct ActiveMenuRenderState {
     pen_check: OwnedPen,
 }
 
+const DISPLAY_STATE: windows::core::GUID =
+    windows::core::GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
+const CONTROL_ID: usize = 2030;
+#[derive(Debug, Clone, Copy)]
+pub enum Control {
+    Normal,
+    Eco,
+    Suspend(Option<u32>),
+    Resume,
+    Toggle,
+}
+#[derive(Default)]
+pub struct Signals {
+    pub locked: bool,
+    pub off: bool,
+    pub sleeping: bool,
+    pub energy_saver: bool,
+    chord: Option<u8>,
+    pub changed: bool,
+    pub pending: std::collections::VecDeque<Control>,
+    pub overflow: bool,
+}
+impl Signals {
+    fn enqueue(&mut self, action: Control) {
+        // Bound work even if another process floods the message queue.
+        if self.pending.len() == 8 {
+            self.overflow = true;
+        } else {
+            self.pending.push_back(action);
+        }
+    }
+}
 struct TraySharedState {
+    signals: Option<Signals>,
     has_ui: bool,
     paused: bool,
     muted: bool,
@@ -207,6 +240,10 @@ impl Drop for OwnedFont {
 /// Native Windows taskbar notification-area icon with automatic `NIM_DELETE` teardown.
 pub struct SystemTrayIcon {
     // Field order: remove tray icon before destroying HWND, custom icon, and unregistering class.
+    wts: Option<crate::raii::WtsSessionNotifyGuard>,
+    session_retry: Option<std::time::Instant>,
+    power: Vec<crate::raii::PowerNotifyGuard>,
+    chord: Option<u8>,
     hwnd: OwnedHwnd,
     custom_icon: Option<OwnedIcon>,
     _class_guard: WindowClassGuard,
@@ -214,7 +251,156 @@ pub struct SystemTrayIcon {
     icon_added: bool,
 }
 
+/// Read only the level and lock flag. Keep the rest of the WTS record private.
+fn current_session_locked() -> Option<bool> {
+    use windows::Win32::System::RemoteDesktop::*;
+    struct Buffer(windows::core::PWSTR);
+    impl Drop for Buffer {
+        fn drop(&mut self) {
+            // SAFETY: This is the single owner of the successful WTS allocation.
+            unsafe { WTSFreeMemory(self.0.0.cast()) }
+        }
+    }
+    let mut raw = windows::core::PWSTR::null();
+    let mut bytes = 0;
+    // SAFETY: Local session only. Output variables live through the synchronous call.
+    unsafe {
+        WTSQuerySessionInformationW(
+            None,
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &mut raw,
+            &mut bytes,
+        )
+    }
+    .ok()?;
+    if raw.is_null() {
+        return None;
+    }
+    let buffer = Buffer(raw);
+    if (bytes as usize) < size_of::<WTSINFOEXW>() {
+        return None;
+    }
+    let info = buffer.0.0.cast::<WTSINFOEXW>();
+    // SAFETY: The WTS buffer has room for this record. Read only initialized
+    // scalar fields, checking the discriminator before accessing the union.
+    unsafe {
+        if (&raw const (*info).Level).read_unaligned() != 1 {
+            return None;
+        }
+        match (&raw const (*info).Data.WTSInfoExLevel1.SessionFlags).read_unaligned() as u32 {
+            WTS_SESSIONSTATE_LOCK => Some(true),
+            WTS_SESSIONSTATE_UNLOCK => Some(false),
+            _ => None,
+        }
+    }
+}
+
 impl SystemTrayIcon {
+    pub fn enable_controls(&mut self) {
+        use windows::Win32::System::{Power::RegisterPowerSettingNotification, RemoteDesktop::*};
+        use windows::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_WINDOW_HANDLE;
+        if self.state.borrow().signals.is_some() {
+            return;
+        }
+        self.state.borrow_mut().signals = Some(Signals::default());
+        let hwnd = self.hwnd.raw();
+        // SAFETY: The guards own each successful registration and drop before this window.
+        unsafe {
+            self.wts = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION)
+                .ok()
+                .map(|()| crate::raii::WtsSessionNotifyGuard::from_raw(hwnd));
+            for guid in [
+                DISPLAY_STATE,
+                crate::host::GUID_POWER_SAVING_STATUS,
+                crate::host::GUID_ENERGY_SAVER_STATUS,
+            ] {
+                if let Ok(h) = RegisterPowerSettingNotification(
+                    windows::Win32::Foundation::HANDLE(hwnd.0),
+                    &guid,
+                    DEVICE_NOTIFY_WINDOW_HANDLE,
+                ) {
+                    self.power.push(crate::raii::PowerNotifyGuard::from_raw(h));
+                }
+            }
+        }
+        // Subscribe first so a later change will reach the message pump.
+        self.refresh_session();
+        if self.wts.is_none() || self.power.len() != 3 {
+            tracing::warn!("Incomplete session or power notifications");
+        }
+    }
+    fn refresh_session(&mut self) {
+        let locked = current_session_locked();
+        if let Some(value) = locked
+            && let Some(s) = &mut self.state.borrow_mut().signals
+        {
+            s.changed |= s.locked != value;
+            s.locked = value;
+        }
+        self.session_retry = (self.wts.is_none() || locked.is_none())
+            .then(|| std::time::Instant::now() + std::time::Duration::from_secs(5));
+    }
+
+    /// The controller must still be able to recover after failed shell registration.
+    pub fn needs_control_retry(&self) -> bool {
+        !self.icon_added || self.session_retry.is_some()
+    }
+
+    pub fn initially_locked(&self) -> bool {
+        self.state
+            .borrow()
+            .signals
+            .as_ref()
+            .is_some_and(|s| s.locked)
+    }
+
+    pub fn set_chord(&mut self, key: Option<u8>) -> std::result::Result<(), String> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::*;
+        if key == self.chord {
+            return Ok(());
+        }
+        // SAFETY: IDs are distinct for each letter and scoped to this live tray HWND.
+        unsafe {
+            if let Some(k) = key {
+                RegisterHotKey(
+                    Some(self.hwnd.raw()),
+                    CONTROL_ID as i32 + i32::from(k),
+                    MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                    u32::from(k),
+                )
+                .map_err(|_| "Suspend shortcut unavailable")?;
+            }
+            if let Some(k) = self.chord
+                && UnregisterHotKey(Some(self.hwnd.raw()), CONTROL_ID as i32 + i32::from(k))
+                    .is_err()
+            {
+                if let Some(new) = key {
+                    let _ =
+                        UnregisterHotKey(Some(self.hwnd.raw()), CONTROL_ID as i32 + i32::from(new));
+                }
+                return Err("Could not release old shortcut".into());
+            }
+        }
+        if let Some(s) = self.state.borrow_mut().signals.as_mut() {
+            s.chord = key;
+            s.pending
+                .retain(|action| !matches!(action, Control::Toggle));
+        }
+        self.chord = key;
+        Ok(())
+    }
+    pub fn take_signals(&self) -> Option<Signals> {
+        let mut st = self.state.borrow_mut();
+        let s = st.signals.as_mut()?;
+        Some(Signals {
+            pending: std::mem::take(&mut s.pending),
+            overflow: std::mem::take(&mut s.overflow),
+            changed: std::mem::take(&mut s.changed),
+            ..*s
+        })
+    }
+
     /// Creates a hidden `HWND_MESSAGE` owner window and registers the tray icon with `tooltip`.
     pub fn new(tooltip: &str) -> Result<Self> {
         Self::new_internal(tooltip, false, None, TrayLabels::default())
@@ -274,6 +460,7 @@ impl SystemTrayIcon {
             unsafe { RegisterWindowMessageW(PCWSTR::from_raw(taskbar_created_wide.as_ptr())) };
 
         let state = Box::new(RefCell::new(TraySharedState {
+            signals: None,
             has_ui,
             paused: false,
             muted: false,
@@ -335,6 +522,10 @@ impl SystemTrayIcon {
         }
 
         Ok(Self {
+            wts: None,
+            session_retry: None,
+            power: Vec::new(),
+            chord: None,
             hwnd,
             custom_icon,
             _class_guard: class_guard,
@@ -406,6 +597,12 @@ impl SystemTrayIcon {
                 DispatchMessageW(&msg);
             }
         }
+        if self
+            .session_retry
+            .is_some_and(|until| std::time::Instant::now() >= until)
+        {
+            self.refresh_session();
+        }
         let (needs_readd, tooltip) = {
             let mut st = self.state.borrow_mut();
             let flag = std::mem::take(&mut st.needs_readd);
@@ -415,7 +612,10 @@ impl SystemTrayIcon {
             let icon_override = self.custom_icon.as_ref().map(|i| i.0);
             if let Ok(nid) = build_notify_icon_data(self.hwnd.raw(), &tooltip, icon_override) {
                 // SAFETY: `nid` is properly sized and re-registers the icon after early boot or Explorer restart.
-                self.icon_added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
+                self.icon_added = unsafe {
+                    Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
+                        || Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool()
+                };
             }
         }
         let mut st = self.state.borrow_mut();
@@ -425,6 +625,7 @@ impl SystemTrayIcon {
 
 impl Drop for SystemTrayIcon {
     fn drop(&mut self) {
+        let _ = self.set_chord(None);
         if self.icon_added {
             let nid = NOTIFYICONDATAW {
                 cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -622,6 +823,47 @@ unsafe extern "system" fn tray_wnd_proc(
         // SAFETY: Pointer is non-null and cleared in `SystemTrayIcon::drop` before deallocation.
         let state_cell = unsafe { &*ptr };
 
+        if let Ok(mut st) = state_cell.try_borrow_mut()
+            && let Some(s) = st.signals.as_mut()
+        {
+            use windows::Win32::UI::WindowsAndMessaging::*;
+            match msg {
+                WM_HOTKEY
+                    if s.chord
+                        .is_some_and(|k| CONTROL_ID + usize::from(k) == wparam.0) =>
+                {
+                    s.enqueue(Control::Toggle)
+                }
+                WM_WTSSESSION_CHANGE => {
+                    if wparam.0 == WTS_SESSION_LOCK as usize {
+                        s.locked = true
+                    }
+                    if wparam.0 == WTS_SESSION_UNLOCK as usize {
+                        s.locked = false
+                    }
+                    s.changed = true;
+                }
+                WM_POWERBROADCAST => {
+                    s.changed = true;
+                    match wparam.0 as u32 {
+                        PBT_APMSUSPEND => s.sleeping = true,
+                        PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => s.sleeping = false,
+                        PBT_POWERSETTINGCHANGE if lparam.0 != 0 => {
+                            if let Some((guid, value)) = crate::host::power_dword(lparam) {
+                                if guid == DISPLAY_STATE && value <= 2 {
+                                    s.off = value == 0;
+                                }
+                                if guid == crate::host::GUID_ENERGY_SAVER_STATUS {
+                                    s.energy_saver = value != 0;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
         if msg == WM_MEASUREITEM {
             let mis_ptr = lparam.0 as *mut MEASUREITEMSTRUCT;
             if !mis_ptr.is_null()
@@ -804,7 +1046,30 @@ fn show_dark_tray_menu(hwnd: HWND, state_cell: &RefCell<TraySharedState>) -> Opt
             st.labels.clone(),
         )
     };
-    let items = build_menu_items(has_ui, paused, muted, has_playlists, &labels);
+    let mut items = build_menu_items(has_ui, paused, muted, has_playlists, &labels);
+    let controls = [
+        ("Normal", Control::Normal),
+        ("Eco", Control::Eco),
+        ("Suspend", Control::Suspend(None)),
+        ("Suspend 15 min", Control::Suspend(Some(15))),
+        ("Suspend 30 min", Control::Suspend(Some(30))),
+        ("Suspend 1 hour", Control::Suspend(Some(60))),
+        ("Resume", Control::Resume),
+    ];
+    if state_cell.borrow().signals.is_some() {
+        for (i, (label, _)) in controls.iter().enumerate() {
+            items.insert(
+                items.len() - 1,
+                TrayMenuItem {
+                    id: CONTROL_ID + i,
+                    is_separator: false,
+                    is_primary: false,
+                    checked: false,
+                    label: encode_wide(label),
+                },
+            );
+        }
+    }
     let item_count = items.len();
 
     let render_state = ActiveMenuRenderState {
@@ -877,6 +1142,11 @@ fn show_dark_tray_menu(hwnd: HWND, state_cell: &RefCell<TraySharedState>) -> Opt
     drop(menu);
     state_cell.borrow_mut().active_menu = None;
 
+    if let Some((_, cmd)) = controls.get((chosen.0 as usize).wrapping_sub(CONTROL_ID))
+        && let Some(s) = state_cell.borrow_mut().signals.as_mut()
+    {
+        s.enqueue(*cmd);
+    }
     match chosen.0 as usize {
         CMD_OPEN_UI => Some(TrayCommand::OpenUi),
         CMD_NEXT_WALLPAPER => Some(TrayCommand::NextWallpaper),
@@ -905,6 +1175,95 @@ mod tests {
             tray.update_status(true, false, "frame-rust paused");
             assert!(tray.poll_commands().is_empty());
         }
+    }
+
+    #[test]
+    fn session_snapshot_and_recovery_deadline() {
+        let mut tray = SystemTrayIcon::new_with_ui("session test").unwrap();
+        tray.enable_controls();
+        if let Some(locked) = current_session_locked() {
+            assert_eq!(tray.initially_locked(), locked);
+            println!("WTS snapshot available");
+        } else {
+            assert!(tray.needs_control_retry());
+            println!("WTS unavailable, retry scheduled");
+        }
+        let registered = tray.icon_added;
+        tray.icon_added = false;
+        assert!(tray.needs_control_retry());
+        let _ = tray.poll_commands();
+        if registered {
+            assert!(
+                tray.icon_added,
+                "failed to recover existing shell registration"
+            );
+        }
+    }
+
+    #[test]
+    fn resource_notifications_and_shortcut_release() {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let mut tray = SystemTrayIcon::new_with_ui("resource test").unwrap();
+        tray.enable_controls();
+        let registrations = tray.power.len();
+        tray.enable_controls();
+        assert_eq!(tray.power.len(), registrations);
+        let mut peer = SystemTrayIcon::new_with_ui("resource conflict test").unwrap();
+        let k = (b'A'..=b'Z')
+            .find(|k| tray.set_chord(Some(*k)).is_ok())
+            .unwrap();
+        assert!(peer.set_chord(Some(k)).is_err());
+        let send = |msg, v| {
+            // SAFETY: Synthetic value-only messages are sent synchronously to our own window.
+            unsafe {
+                SendMessageW(tray.hwnd.raw(), msg, Some(WPARAM(v)), None);
+            }
+        };
+        send(WM_HOTKEY, CONTROL_ID + usize::from(k));
+        send(WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK as usize);
+        send(WM_POWERBROADCAST, PBT_APMSUSPEND as usize);
+        let s = tray.take_signals().unwrap();
+        assert!(s.locked && s.sleeping && matches!(s.pending.front(), Some(Control::Toggle)));
+        for _ in 0..9 {
+            send(WM_HOTKEY, CONTROL_ID + usize::from(k));
+        }
+        assert!(tray.initially_locked());
+        let batch = tray.take_signals().unwrap();
+        assert_eq!(batch.pending.len(), 8);
+        assert!(batch.overflow);
+        send(WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK as usize);
+        send(WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC as usize);
+        let s = tray.take_signals().unwrap();
+        assert!(!s.locked && !s.sleeping && s.pending.is_empty() && !s.overflow);
+        send(WM_HOTKEY, CONTROL_ID + usize::from(k) + 1);
+        assert!(tray.take_signals().unwrap().pending.is_empty());
+        let power = |guid: windows::core::GUID, len: u32, value: u32| {
+            #[repr(C)]
+            struct Record(windows::core::GUID, u32, u32);
+            let record = Record(guid, len, value);
+            // SAFETY: Synchronous delivery to our own window while the test record lives.
+            unsafe {
+                SendMessageW(
+                    tray.hwnd.raw(),
+                    WM_POWERBROADCAST,
+                    Some(WPARAM(PBT_POWERSETTINGCHANGE as usize)),
+                    Some(LPARAM(std::ptr::from_ref(&record) as isize)),
+                );
+            }
+        };
+        power(DISPLAY_STATE, 1, 0);
+        assert!(!tray.take_signals().unwrap().off);
+        power(DISPLAY_STATE, 4, 0);
+        power(crate::host::GUID_ENERGY_SAVER_STATUS, 4, 1);
+        let both = tray.take_signals().unwrap();
+        assert!(both.off && both.energy_saver);
+        power(DISPLAY_STATE, 4, 1);
+        let saver = tray.take_signals().unwrap();
+        assert!(!saver.off && saver.energy_saver);
+        power(crate::host::GUID_ENERGY_SAVER_STATUS, 4, 0);
+        assert!(!tray.take_signals().unwrap().energy_saver);
+        drop(tray);
+        peer.set_chord(Some(k)).unwrap();
     }
 
     #[test]

@@ -1,4 +1,10 @@
+[[bin]]
+name = "halcyon-worker"
+path = "src/halcyon.rs"
+test = false
+
 [package]
+default-run = "frame-tools"
 name = "frame-tools"
 version.workspace = true
 edition.workspace = true

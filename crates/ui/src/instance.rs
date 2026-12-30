@@ -16,6 +16,8 @@ const DEFAULT_ACTIVATE_EVENT_NAME: &str = "Local\\frame-rust-ui-activate-v1";
 
 /// RAII guard holding the per-user single-instance mutex and window-activation event.
 pub struct SingleInstanceGuard {
+    // A session-local activation event cannot serialize the same user's other sessions.
+    _profile_lock: Option<std::fs::File>,
     mutex: HANDLE,
     activate_event: HANDLE,
 }
@@ -27,6 +29,36 @@ impl SingleInstanceGuard {
     /// - Returns `Ok(None)` if another instance is already running (after signaling it to
     ///   restore and focus its window).
     pub fn acquire() -> Result<Option<Self>, String> {
+        if let Some(profile) = frame_scene::profile::active() {
+            let prefix = format!("Local\\{}", profile.namespace);
+            // Publish the auto-reset event before claiming the mutex so a concurrent
+            // launch cannot signal a missing event. No foreground grant to unrelated apps.
+            let event = encode_wide(&format!("{prefix}-activate"));
+            let mut guard = Self {
+                _profile_lock: None,
+                mutex: HANDLE::default(),
+                // SAFETY: The name remains NUL terminated and live throughout the call.
+                activate_event: unsafe {
+                    CreateEventW(None, false, false, PCWSTR::from_raw(event.as_ptr()))
+                }
+                .map_err(|e| format!("CreateEventW failed: {e}"))?,
+            };
+            let name = encode_wide(&format!("{prefix}-instance"));
+            // SAFETY: The terminated name lives through the call. The guard owns both handles.
+            let mutex = unsafe { CreateMutexW(None, false, PCWSTR::from_raw(name.as_ptr())) }
+                .map_err(|e| format!("CreateMutexW failed: {e}"))?;
+            // SAFETY: Read the thread's last error immediately after CreateMutexW.
+            let duplicate = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+            guard.mutex = mutex;
+            if duplicate {
+                // SAFETY: Guard keeps the shared event alive until after the signal.
+                unsafe { SetEvent(guard.activate_event) }
+                    .map_err(|e| format!("Activation failed: {e}"))?;
+                return Ok(None);
+            }
+            guard._profile_lock = Some(profile.lock_writer()?);
+            return Ok(Some(guard));
+        }
         Self::acquire_named(DEFAULT_MUTEX_NAME, DEFAULT_ACTIVATE_EVENT_NAME)
     }
 
@@ -82,6 +114,7 @@ impl SingleInstanceGuard {
             };
 
         Ok(Some(Self {
+            _profile_lock: None,
             mutex,
             activate_event,
         }))
@@ -96,6 +129,7 @@ impl SingleInstanceGuard {
 
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
+        self._profile_lock = None;
         if !self.activate_event.is_invalid() {
             // SAFETY: Owned kernel event handle closed once on drop.
             unsafe {

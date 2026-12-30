@@ -34,7 +34,7 @@ pub fn music_wallpaper_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir);
     #[cfg(target_os = "linux")]
     let base = crate::linux_paths::data_home().unwrap_or_else(std::env::temp_dir);
-    base.join("frame-rust").join("music")
+    base.join(crate::profile::data_dir()).join("music")
 }
 
 /// Ensures the managed Now Playing / Music wallpaper directory contains valid `project.json`

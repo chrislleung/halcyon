@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Power::{POWERBROADCAST_SETTING, RegisterPowerSettingNotification};
+use windows::Win32::System::Power::RegisterPowerSettingNotification;
 use windows::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification,
 };
@@ -43,11 +43,43 @@ use crate::raii::{
 use crate::window::{Synthetic24h2Host, WallpaperWindow};
 pub use crate::{DesktopHostConfig, HostFrameEvents};
 
+/// Copy only DWORD settings. A message does not establish alignment,
+/// readability or Rust provenance for a variable-length payload.
+pub(crate) fn power_dword(param: LPARAM) -> Option<(GUID, u32)> {
+    use windows::Win32::System::{
+        Diagnostics::Debug::ReadProcessMemory, Threading::GetCurrentProcess,
+    };
+    #[repr(C)]
+    #[derive(Default)]
+    struct Notification {
+        guid: GUID,
+        len: u32,
+        value: u32,
+    }
+    let mut local = Notification::default();
+    let mut copied = 0;
+    // SAFETY: Windows checks the source range in this process. The destination
+    // is a writable fixed-size record with no invalid bit patterns.
+    unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            param.0 as *const _,
+            std::ptr::from_mut(&mut local).cast(),
+            size_of::<Notification>(),
+            Some(&mut copied),
+        )
+        .ok()?;
+    }
+    (copied == size_of::<Notification>() && local.len == 4).then_some((local.guid, local.value))
+}
+
 /// `GUID_POWER_SAVING_STATUS` (`{E00958C0-C213-4ACE-AC77-FECCED2EEEA5}`).
-const GUID_POWER_SAVING_STATUS: GUID = GUID::from_u128(0xE009_58C0_C213_4ACE_AC77_FECC_ED2E_EEA5);
+pub(crate) const GUID_POWER_SAVING_STATUS: GUID =
+    GUID::from_u128(0xE009_58C0_C213_4ACE_AC77_FECC_ED2E_EEA5);
 
 /// `GUID_ENERGY_SAVER_STATUS`, Windows 11 24H2 and later. Older versions never send it.
-const GUID_ENERGY_SAVER_STATUS: GUID = GUID::from_u128(0x550E_8400_E29B_41D4_A716_4466_5544_0000);
+pub(crate) const GUID_ENERGY_SAVER_STATUS: GUID =
+    GUID::from_u128(0x550E_8400_E29B_41D4_A716_4466_5544_0000);
 
 static OBSERVER_CLASS_COUNTER: AtomicUsize = AtomicUsize::new(1);
 
@@ -707,20 +739,11 @@ unsafe extern "system" fn observer_wnd_proc(
                     }
                 }
                 WM_POWERBROADCAST => {
-                    if wparam.0 == PBT_POWERSETTINGCHANGE as usize && lparam.0 != 0 {
-                        // SAFETY: For `PBT_POWERSETTINGCHANGE`, `lparam` points to a
-                        // `POWERBROADCAST_SETTING` that is valid while the message is handled.
-                        let setting = unsafe { &*(lparam.0 as *const POWERBROADCAST_SETTING) };
-                        if setting.PowerSetting == GUID_ENERGY_SAVER_STATUS
-                            && setting.DataLength as usize >= std::mem::size_of::<u32>()
-                        {
-                            // SAFETY: `Data` holds `DataLength` bytes, at least the four of the
-                            // status, with no promise about their alignment.
-                            let status = unsafe {
-                                std::ptr::read_unaligned(setting.Data.as_ptr().cast::<u32>())
-                            };
-                            crate::pause::set_energy_saver_status(status);
-                        }
+                    if wparam.0 == PBT_POWERSETTINGCHANGE as usize
+                        && let Some((guid, status)) = power_dword(lparam)
+                        && guid == GUID_ENERGY_SAVER_STATUS
+                    {
+                        crate::pause::set_energy_saver_status(status);
                     }
                     flags.power_changed.store(true, Ordering::Release);
                 }

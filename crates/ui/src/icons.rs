@@ -109,9 +109,8 @@ impl IconAutoHider {
         set_desktop_icons_visible(true);
         self.hidden = false;
         let _ = std::fs::remove_file(&self.marker);
-        if let Some(mut guard) = self.guard.take() {
-            let _ = guard.kill();
-            let _ = guard.wait();
+        if let Some(guard) = self.guard.take() {
+            crate::supervisor::terminate_child(guard);
         }
     }
 }

@@ -713,7 +713,8 @@ pub(crate) fn describe_covering_window(
 }
 
 #[cfg(windows)]
-fn sample_foreground_window(
+/// Inspect only the visible foreground window, without a desktop or process scan.
+pub fn sample_foreground_window(
     ignored_hwnds: &HashSet<isize>,
     query_exe: bool,
 ) -> (Option<(isize, PixelRect)>, Option<String>) {

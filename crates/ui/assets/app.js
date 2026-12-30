@@ -4191,6 +4191,82 @@
     document.getElementById("set-close-tray").checked = Boolean(state.settings.closeToTray);
     document.getElementById("set-single-decode").checked = Boolean(state.settings.singleDecodeClone);
     document.getElementById("set-hide-icons").value = String(state.settings.hideDesktopIconsMinutes || 0);
+    function renderPerformance(settings) {
+      const panel = document.getElementById("performance");
+      const form = document.getElementById("perf-settings");
+      panel.hidden = false;
+      const send = command => post({ cmd: "performance", command });
+      const modes = ["Normal", "Eco", "Suspended"];
+      const intents = ["Enabled", "Paused", "Disabled"];
+      const fields = {
+        wallpaper: ["Wallpapers", intents], shortcuts: ["Wallpaper shortcuts", intents],
+        background: ["Background downloads and scans", intents],
+        fullscreen: ["Fullscreen", modes], game: ["Windowed game", modes],
+        battery: ["On battery", modes], saver: ["Battery saver", modes],
+        pressure: ["Sustained pressure", modes],
+        cpu: ["CPU %", 100], gpu: ["GPU engine %", 100], ram_mb: ["Available RAM (MiB)", 1048576],
+        low_battery: ["Low battery %", 100], margin: ["Recovery margin (percentage points)", 99],
+        ram_margin_mb: ["RAM recovery margin (MiB)", 1048576],
+        dwell: ["Pressure duration (seconds)", 3600], cooldown: ["Recovery delay (seconds)", 3600]
+      };
+      if (!form.onsubmit) {
+        for (const action of ["Normal", "Eco", "Resume", "Suspend", 15, 30, 60]) {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.textContent = typeof action === "number" ? "Suspend " + action + " min" : action;
+          b.onclick = () => send(typeof action === "number" ? { action: "Suspend", minutes: action } : { action });
+          document.getElementById("perf-actions").append(b);
+        }
+        const time = document.getElementById("perf-time");
+        document.getElementById("perf-timer").onclick = () => {
+          if (time.reportValidity() && time.value) send({action: "Suspend", minutes: time.valueAsNumber});
+        };
+        for (const [key, [title, range]] of Object.entries(fields)) {
+          const label = document.createElement("label");
+          label.textContent = title;
+          const input = document.createElement(Array.isArray(range) ? "select" : "input");
+          input.name = key;
+          if (Array.isArray(range)) for (const v of range) input.add(new Option(v, v));
+          else Object.assign(input, {type: "number", min: 0, max: range, required: true});
+          label.append(input);
+          document.getElementById("perf-fields").append(label);
+        }
+        form.oninput = () => { form.dataset.dirty = "yes"; };
+        form.onsubmit = event => {
+          event.preventDefault();
+          const values = Object.fromEntries(new FormData(form));
+          for (const [key, [, range]] of Object.entries(fields)) if (!Array.isArray(range)) values[key] = Number(values[key]);
+          const lines = text => text.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+          values.key = values.key.toUpperCase();
+          values.games = lines(values.games);
+          values.apps = Object.fromEntries(lines(values.apps).map(line => {
+            const i = line.lastIndexOf("=");
+            return [line.slice(0, i).trim(), line.slice(i+1).trim()];
+          }));
+          values.base = form.dataset.base;
+          delete form.dataset.dirty;
+          send({action: "Configure", settings: values});
+        };
+      }
+      form.dataset.base = settings.base;
+      if (form.dataset.dirty) return;
+      for (const key of Object.keys(fields)) form.elements[key].value = settings[key];
+      form.elements.key.value = settings.key;
+      form.elements.games.value = settings.games.join("\n");
+      form.elements.apps.value = Object.entries(settings.apps).map(pair => pair.join("=")).join("\n");
+    }
+    if (state.settings.developmentProfile) {
+      document.title = "Halcyon development · " + state.settings.developmentProfile;
+      document.getElementById("dev-profile").hidden = false;
+      document.getElementById("dev-profile-name").textContent = "Halcyon development · " + state.settings.developmentProfile;
+      const resume = document.getElementById("dev-resume");
+      resume.checked = state.settings.resumeOnLaunch;
+      if (state.settings.performance) renderPerformance(state.settings.performance);
+      resume.onchange = () => post({ cmd: "setResumeOnLaunch", enabled: resume.checked });
+      for (const id of ["set-start-windows", "ob-start-windows", "set-check-updates"]) {
+        document.getElementById(id).closest(".win-setting-card").style.display = "none";
+      }
+    }
     document.getElementById("set-start-windows").checked = Boolean(state.settings.startWithWindows);
     const syncDesktopEl = document.getElementById("set-sync-win-wallpaper");
     if (syncDesktopEl) syncDesktopEl.checked = Boolean(state.settings.syncWindowsWallpaper);

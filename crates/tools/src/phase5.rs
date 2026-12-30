@@ -108,6 +108,10 @@ pub(crate) fn cmd_list_library(args: &[String]) -> Result<(), String> {
 
 /// `frame-tools show-config [--config <path>]`
 pub(crate) fn cmd_show_config(args: &[String]) -> Result<(), String> {
+    if let Some(profile) = frame_scene::profile::active() {
+        println!("{}", profile.public_preferences()?);
+        return Ok(());
+    }
     let path = parse_str_flag(args, "--config")
         .map(PathBuf::from)
         .unwrap_or_else(AppSettings::default_path);

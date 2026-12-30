@@ -118,7 +118,8 @@ pub fn static_sync_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("frame-rust").join("static-sync")
+    base.join(frame_scene::profile::data_dir())
+        .join("static-sync")
 }
 
 /// Snapshot of the settings fields needed to generate and apply a static still frame.
@@ -168,31 +169,71 @@ enum SyncJob {
 /// Serializes all COM (`IDesktopWallpaper`), WinRT (`LockScreen`), backup JSON, and off-screen
 /// capture work onto a dedicated STA worker thread so `frame-ui` never blocks or races.
 pub struct StaticWallpaperSyncer {
-    tx: mpsc::Sender<SyncJob>,
+    worker: std::sync::OnceLock<(mpsc::Sender<SyncJob>, thread::JoinHandle<()>)>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
     next_gen: Arc<AtomicU64>,
     latest_by_monitor: Arc<Mutex<BTreeMap<String, u64>>>,
 }
 
 impl StaticWallpaperSyncer {
-    /// Spawns the background static wallpaper sync worker thread.
+    /// Resources are acquired only for an actual apply or restore.
     #[must_use]
     pub fn new() -> Self {
-        let (tx, rx) = mpsc::channel::<SyncJob>();
         let next_gen = Arc::new(AtomicU64::new(1));
         let latest_by_monitor = Arc::new(Mutex::new(BTreeMap::<String, u64>::new()));
-        let latest_clone = Arc::clone(&latest_by_monitor);
-
-        let _ = thread::Builder::new()
-            .name("frame-static-wallpaper".to_string())
-            .spawn(move || worker_loop(rx, latest_clone));
-
         Self {
-            tx,
+            worker: Default::default(),
+            cancel: Arc::default(),
             next_gen,
             latest_by_monitor,
         }
     }
 
+    fn enqueue(&self, job: SyncJob) {
+        if self.cancel.load(Ordering::Acquire) {
+            return;
+        }
+        if self.worker.get().is_none() {
+            let (tx, rx) = mpsc::channel();
+            let latest = self.latest_by_monitor.clone();
+            let cancel = self.cancel.clone();
+            match thread::Builder::new()
+                .name("frame-static-wallpaper".into())
+                .spawn(move || worker_loop(rx, latest, cancel))
+            {
+                Ok(handle) => {
+                    let _ = self.worker.set((tx, handle));
+                }
+                Err(e) => {
+                    tracing::warn!("Static sync unavailable: {e}");
+                    return;
+                }
+            }
+        }
+        if let Some((tx, _)) = self.worker.get() {
+            let _ = tx.send(job);
+        }
+    }
+
+    pub(crate) fn unload(&mut self) -> Result<(), String> {
+        if let Some((tx, handle)) = self.worker.take() {
+            self.cancel.store(true, Ordering::Release);
+            drop(tx);
+            for _ in 0..50 {
+                if handle.is_finished() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            if !handle.is_finished() {
+                let _ = self.worker.set((mpsc::channel().0, handle));
+                return Err("Static wallpaper sync still stopping".into());
+            }
+            self.cancel = Arc::default();
+            handle.join().map_err(|_| "Static wallpaper sync failed")?;
+        }
+        Ok(())
+    }
     /// Schedules asynchronous still capture and Windows desktop/lock-screen application.
     ///
     /// Does nothing if both `sync_windows_wallpaper` and `sync_windows_lockscreen` are `false`.
@@ -222,7 +263,7 @@ impl StaticWallpaperSyncer {
             }
             map.insert(key.clone(), gen_id);
         }
-        let _ = self.tx.send(SyncJob::Apply {
+        self.enqueue(SyncJob::Apply {
             generation: gen_id,
             monitor_key: key,
             wallpaper_path,
@@ -234,12 +275,12 @@ impl StaticWallpaperSyncer {
 
     /// Restores the user's backed-up original Windows desktop wallpaper asynchronously.
     pub fn schedule_restore_desktop(&self) {
-        let _ = self.tx.send(SyncJob::RestoreDesktop);
+        self.enqueue(SyncJob::RestoreDesktop);
     }
 
     /// Restores the user's backed-up original Windows lock screen image asynchronously.
     pub fn schedule_restore_lockscreen(&self) {
-        let _ = self.tx.send(SyncJob::RestoreLockscreen);
+        self.enqueue(SyncJob::RestoreLockscreen);
     }
 }
 
@@ -305,12 +346,19 @@ impl Drop for CoTaskMemStr {
     }
 }
 
-fn worker_loop(rx: mpsc::Receiver<SyncJob>, latest_by_monitor: Arc<Mutex<BTreeMap<String, u64>>>) {
+fn worker_loop(
+    rx: mpsc::Receiver<SyncJob>,
+    latest_by_monitor: Arc<Mutex<BTreeMap<String, u64>>>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+) {
     let _com = ComGuard::init_sta();
     let backup_path = StaticWallpaperBackup::default_path();
     let sync_dir = static_sync_dir();
 
     while let Ok(job) = rx.recv() {
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
         match job {
             SyncJob::Apply {
                 generation,
@@ -339,6 +387,7 @@ fn worker_loop(rx: mpsc::Receiver<SyncJob>, latest_by_monitor: Arc<Mutex<BTreeMa
                     &worker_exe,
                     &snapshot,
                     &sync_dir,
+                    &cancel,
                 ) {
                     Ok(Some(p)) => p,
                     Ok(None) => continue,
@@ -357,7 +406,7 @@ fn worker_loop(rx: mpsc::Receiver<SyncJob>, latest_by_monitor: Arc<Mutex<BTreeMa
                     .ok()
                     .and_then(|m| m.get(&monitor_key).copied())
                     .is_none_or(|cur| cur == generation);
-                if !still_latest {
+                if !still_latest || cancel.load(Ordering::Acquire) {
                     continue;
                 }
 
@@ -615,14 +664,27 @@ fn classify_wallpaper(path: &Path) -> WallpaperType {
     }
 }
 
-fn run_child_with_timeout(mut cmd: Command, timeout: Duration) -> Result<(), String> {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
+pub(crate) fn run_child_with_timeout(
+    mut cmd: Command,
+    cancel: &std::sync::atomic::AtomicBool,
+    timeout: Duration,
+) -> Result<(), String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("Cancelled".into());
+    }
+    let job = frame_scene::profile::active()
+        .map(|_| crate::supervisor::OwnedJobObject::new_kill_on_close())
+        .transpose()?;
+    cmd.stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("failed to spawn capture helper: {e}"))?;
+        .creation_flags(CREATE_NO_WINDOW);
+    let mut child = if let Some(job) = job.as_ref() {
+        job.spawn_gated(&mut cmd, "capture")?
+    } else {
+        cmd.stdin(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("failed to spawn capture helper: {e}"))?
+    };
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
@@ -634,16 +696,14 @@ fn run_child_with_timeout(mut cmd: Command, timeout: Duration) -> Result<(), Str
                 };
             }
             Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    crate::supervisor::terminate_child(child);
                     return Err("capture helper timed out".to_string());
                 }
                 thread::sleep(Duration::from_millis(30));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                crate::supervisor::terminate_child(child);
                 return Err(format!("capture helper wait failed: {e}"));
             }
         }
@@ -660,6 +720,7 @@ fn capture_still_for_wallpaper(
     worker_exe: &Path,
     snapshot: &StaticSyncSettingsSnapshot,
     sync_dir: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<Option<PathBuf>, String> {
     if !wallpaper_path.exists() {
         return Ok(None);
@@ -708,13 +769,16 @@ fn capture_still_for_wallpaper(
                             .arg(&out_jpg)
                             .arg("--max-width")
                             .arg("0");
-                        if run_child_with_timeout(cmd, VIDEO_CAPTURE_TIMEOUT).is_ok()
+                        if run_child_with_timeout(cmd, cancel, VIDEO_CAPTURE_TIMEOUT).is_ok()
                             && out_jpg.is_file()
                         {
                             cleanup_old_stills(sync_dir, &prefix, &out_jpg);
                             return Ok(Some(out_jpg));
                         }
                         let _ = fs::remove_file(&out_jpg);
+                    }
+                    if cancel.load(Ordering::Acquire) {
+                        return Ok(None);
                     }
                     // Fallback: built-in Windows Media Foundation frame extractor.
                     if let Some(rgb) = crate::protocol::extract_video_frame_mf(&mfile) {
@@ -750,7 +814,9 @@ fn capture_still_for_wallpaper(
                 if snapshot.high_perf_gpu {
                     cmd.arg("--high-perf");
                 }
-                if run_child_with_timeout(cmd, SCENE_CAPTURE_TIMEOUT).is_ok() && out_png.is_file() {
+                if run_child_with_timeout(cmd, cancel, SCENE_CAPTURE_TIMEOUT).is_ok()
+                    && out_png.is_file()
+                {
                     cleanup_old_stills(sync_dir, &prefix, &out_png);
                     return Ok(Some(out_png));
                 }
@@ -769,7 +835,8 @@ fn capture_still_for_wallpaper(
                     .arg(format!("{width}x{height}"))
                     .arg("--time")
                     .arg("0.5");
-                if run_child_with_timeout(cmd, LIVE2D_CAPTURE_TIMEOUT).is_ok() && out_png.is_file()
+                if run_child_with_timeout(cmd, cancel, LIVE2D_CAPTURE_TIMEOUT).is_ok()
+                    && out_png.is_file()
                 {
                     cleanup_old_stills(sync_dir, &prefix, &out_png);
                     return Ok(Some(out_png));

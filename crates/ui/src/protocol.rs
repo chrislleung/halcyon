@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 #[cfg(target_os = "linux")]
 use std::sync::PoisonError;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -87,6 +87,11 @@ pub const UI_ENTRY_URL: &str = "https://frameui.localhost/index.html";
 #[cfg(target_os = "linux")]
 pub const UI_ENTRY_URL: &str = "frameui://localhost/index.html";
 
+pub const DEV_ENTRY: &str = "https://halcyonui.localhost/index.html";
+pub fn trusted_dev_message(url: &str, size: usize) -> bool {
+    url == DEV_ENTRY && size <= 1024 * 1024
+}
+
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const PICKER_JS: &str = include_str!("../assets/picker.js");
 const PICKER_CSS: &str = include_str!("../assets/picker.css");
@@ -126,6 +131,7 @@ pub const TRAY_LOGO_PNG: &[u8] = include_bytes!("../assets/tray.png");
 /// or path traversal risks from WebView requests.
 #[derive(Debug, Clone, Default)]
 pub struct PreviewRegistry {
+    pub(crate) cancel: Arc<AtomicBool>,
     map: Arc<RwLock<HashMap<String, PathBuf>>>,
     /// Files of the open Browse Folder picker, served under `browse/`.
     #[cfg(any(windows, target_os = "linux"))]
@@ -214,7 +220,7 @@ pub fn serve_ui_request(
         other => {
             #[cfg(any(windows, target_os = "linux"))]
             if let Some(rest) = other.strip_prefix("browse/") {
-                return crate::browse::serve(&previews.browse, rest);
+                return crate::browse::serve_until(&previews.browse, rest, &previews.cancel);
             }
             if let Some(encoded_key) = other.strip_prefix("preview/") {
                 serve_preview(previews, encoded_key, request.uri().query())
@@ -231,7 +237,7 @@ fn thumbnail_cache_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("frame-rust").join("thumbs")
+    base.join(frame_scene::profile::data_dir()).join("thumbs")
 }
 
 /// Directory storing on-disk static JPEG grid thumbnails (`%LOCALAPPDATA%\frame-rust\thumbs`).
@@ -244,7 +250,7 @@ fn thumbnail_cache_dir() -> PathBuf {
     return test_env::cache_dir();
     #[cfg_attr(test, allow(unreachable_code))]
     let base = frame_scene::linux_paths::cache_home().unwrap_or_else(std::env::temp_dir);
-    base.join("frame-rust").join("thumbs")
+    base.join(frame_scene::profile::data_dir()).join("thumbs")
 }
 
 /// Computes a compact `<len>_<mtime_secs>` fingerprint for an on-disk preview image.
@@ -644,7 +650,7 @@ fn extract_video_frame_mf_at(path: &Path, seek_hns: Option<i64>) -> Option<RgbIm
 /// MP4 files with an empty `stss` sync-sample table (`stss count=0`), `.webm` (VP8/VP9/AV1),
 /// `.mkv`, and HEVC without Microsoft's paid codec extension — without mapping `libmpv-2.dll` into
 /// the long-lived `frame-ui` process.
-fn extract_video_frame_worker(path: &Path) -> Option<RgbImage> {
+fn extract_video_frame_worker(path: &Path, cancel: &AtomicBool) -> Option<RgbImage> {
     static WORKER_THUMB_LOCK: Mutex<()> = Mutex::new(());
     static SEQ: AtomicU64 = AtomicU64::new(0);
     #[cfg(windows)]
@@ -669,6 +675,9 @@ fn extract_video_frame_worker(path: &Path) -> Option<RgbImage> {
     }
 
     let _guard = WORKER_THUMB_LOCK.lock().ok()?;
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     #[cfg(windows)]
     let tmp_dir = std::env::temp_dir();
@@ -697,6 +706,18 @@ fn extract_video_frame_worker(path: &Path) -> Option<RgbImage> {
     command.stderr(Stdio::piped());
     #[cfg(target_os = "linux")]
     let started = Instant::now();
+    #[cfg(windows)]
+    let job = frame_scene::profile::active()
+        .map(|_| crate::supervisor::OwnedJobObject::new_kill_on_close())
+        .transpose()
+        .ok()?;
+    #[cfg(windows)]
+    let mut child = if let Some(job) = &job {
+        job.spawn_gated(&mut command, "thumbnail").ok()?
+    } else {
+        command.spawn().ok()?
+    };
+    #[cfg(target_os = "linux")]
     let mut child = command.spawn().ok()?;
     #[cfg(target_os = "linux")]
     let report = child.stderr.take().map(|mut pipe| {
@@ -712,16 +733,26 @@ fn extract_video_frame_worker(path: &Path) -> Option<RgbImage> {
         match child.try_wait() {
             Ok(Some(status)) => break status.success(),
             Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    #[cfg(windows)]
+                    crate::supervisor::terminate_child(child);
+                    #[cfg(target_os = "linux")]
+                    {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
                     break false;
                 }
                 thread::sleep(Duration::from_millis(25));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                #[cfg(windows)]
+                crate::supervisor::terminate_child(child);
+                #[cfg(target_os = "linux")]
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
                 break false;
             }
         }
@@ -748,13 +779,13 @@ fn extract_video_frame_worker(path: &Path) -> Option<RgbImage> {
         .map(DynamicImage::into_rgb8)
 }
 
-fn build_video_thumbnail_jpeg(path: &Path) -> Option<Vec<u8>> {
+fn build_video_thumbnail_jpeg(path: &Path, cancel: &AtomicBool) -> Option<Vec<u8>> {
     #[cfg(windows)]
     let rgb = extract_video_frame_shell(path)
         .or_else(|| extract_video_frame_mf(path))
-        .or_else(|| extract_video_frame_worker(path))?;
+        .or_else(|| extract_video_frame_worker(path, cancel))?;
     #[cfg(target_os = "linux")]
-    let rgb = extract_video_frame_worker(path)?;
+    let rgb = extract_video_frame_worker(path, cancel)?;
     let dyn_img = DynamicImage::ImageRgb8(rgb);
     let resized = if dyn_img.width() > 480 || dyn_img.height() > 270 {
         dyn_img.thumbnail(480, 270).to_rgb8()
@@ -770,8 +801,14 @@ fn build_video_thumbnail_jpeg(path: &Path) -> Option<Vec<u8>> {
 /// Encodes the first frame of `path` (image or local video) into a compact static JPEG thumbnail
 /// composited over the dark card background (`#171a20`).
 pub fn build_static_thumbnail_jpeg(path: &Path) -> Option<Vec<u8>> {
+    build_thumbnail_until(path, &AtomicBool::new(false))
+}
+fn build_thumbnail_until(path: &Path, cancel: &AtomicBool) -> Option<Vec<u8>> {
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
     if is_video_preview_path(path) {
-        return build_video_thumbnail_jpeg(path);
+        return build_video_thumbnail_jpeg(path, cancel);
     }
     let ext = path
         .extension()
@@ -901,7 +938,14 @@ fn build_unless_known_broken(cache_file: &Path, path: &Path) -> Option<Vec<u8>> 
     Some(jpeg)
 }
 
-pub(crate) fn load_or_build_thumbnail(key: &str, path: &Path) -> Option<Vec<u8>> {
+pub(crate) fn load_or_build_thumbnail(
+    key: &str,
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Option<Vec<u8>> {
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
     let stamp = file_stamp(path)?;
     let cache_dir = thumbnail_cache_dir();
     let cache_file = cache_dir.join(format!("{key}_{stamp}.jpg"));
@@ -914,7 +958,7 @@ pub(crate) fn load_or_build_thumbnail(key: &str, path: &Path) -> Option<Vec<u8>>
     return build_unless_known_broken(&cache_file, path);
     #[cfg(windows)]
     {
-        let jpeg = build_static_thumbnail_jpeg(path)?;
+        let jpeg = build_thumbnail_until(path, cancel)?;
         if fs::create_dir_all(&cache_dir).is_ok() {
             let tmp = cache_dir.join(format!("{key}_{stamp}.{}.tmp", std::process::id()));
             if fs::write(&tmp, &jpeg).is_ok() {
@@ -954,7 +998,7 @@ fn serve_preview(
 
     let is_video = is_video_preview_path(&path);
     if (want_thumb || is_video)
-        && let Some(jpeg) = load_or_build_thumbnail(&key, &path)
+        && let Some(jpeg) = load_or_build_thumbnail(&key, &path, &previews.cancel)
     {
         return Response::builder()
             .status(StatusCode::OK)
@@ -992,7 +1036,7 @@ fn text_response(
         .unwrap_or_else(|_| Response::new(Cow::Borrowed(b"".as_slice())))
 }
 
-fn not_found(msg: &'static str) -> Response<Cow<'static, [u8]>> {
+pub(crate) fn not_found(msg: &'static str) -> Response<Cow<'static, [u8]>> {
     Response::builder()
         .status(StatusCode::NOT_FOUND)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
@@ -1316,6 +1360,22 @@ mod tests {
             .unwrap();
         let resp2 = serve_ui_request(&registry, "en", &missing_req);
         assert_eq!(resp2.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn cancelled_thumbnail_skips_valid_input() {
+        let file = std::env::temp_dir().join(format!("halcyon-preview-{}.png", std::process::id()));
+        let mut out = fs::File::create_new(&file).unwrap();
+        DynamicImage::new_rgb8(16, 16)
+            .write_to(&mut out, image::ImageFormat::Png)
+            .unwrap();
+        drop(out);
+        let cancel = AtomicBool::new(false);
+        assert!(build_thumbnail_until(&file, &cancel).is_some());
+        cancel.store(true, Ordering::Release);
+        assert!(build_thumbnail_until(&file, &cancel).is_none());
+        assert!(load_or_build_thumbnail("ignored", &file, &cancel).is_none());
+        fs::remove_file(file).unwrap();
     }
 
     #[test]

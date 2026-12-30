@@ -39,14 +39,15 @@ use crate::ipc::{
     UiRequest, UiSettingsDto, UiStateSnapshot, UiToast, UiTrial, UiWallpaperItem,
     build_library_items, build_monitor_items, is_managed_deletable_path, resolve_existing_dir,
 };
+use crate::lifecycle::{Command as ModuleCommand, Module};
 #[cfg(target_os = "linux")]
 use crate::protocol::is_trusted_ui_url;
 #[cfg(windows)]
 use crate::protocol::serve_ui_request;
 use crate::protocol::{PreviewRegistry, TRAY_LOGO_PNG, UI_ENTRY_URL, UI_PROTOCOL_SCHEME};
 use crate::sources::{
-    ExternalDownloadProgress, ExternalSourcePageResult, download_external_wallpaper_with_progress,
-    fetch_external_source_page,
+    ExternalDownloadProgress, ExternalSourcePageResult, download_external_wallpaper_into,
+    external_downloads_dir, fetch_external_source_page,
 };
 use crate::supervisor::WallpaperSupervisor;
 use crate::supervisor::connected_monitors;
@@ -70,16 +71,41 @@ use crate::workshop::{
 };
 use crate::youtube::{
     YouTubeDownloadOutcome, YouTubeDownloadProgress, YouTubeDownloadRequest, YouTubePreview,
-    YouTubeToolStatus, check_ytdlp_status, download_youtube_wallpaper_with_progress,
+    YouTubeToolStatus, check_status_until, download_youtube_wallpaper_with_progress,
     probe_youtube_url, save_youtube_stream_wallpaper,
 };
+use frame_scene::profile;
 
+#[cfg(windows)]
+#[path = "orchestration.rs"]
+mod orchestration;
 #[path = "app_browse.rs"]
 mod picker;
 #[path = "app_trial.rs"]
 mod trying;
 #[path = "app_upkeep.rs"]
 mod upkeep;
+#[cfg(target_os = "linux")]
+impl UiApp {
+    fn background_enabled(&self) -> bool {
+        true
+    }
+    fn shortcuts_enabled(&self) -> bool {
+        true
+    }
+    fn suspended(&self) -> bool {
+        false
+    }
+    fn wallpaper_blocked(&self) -> bool {
+        false
+    }
+}
+#[cfg(windows)]
+impl UiApp {
+    fn wallpaper_blocked(&self) -> bool {
+        self.supervisor.blocked
+    }
+}
 
 /// Longest time between two looks at the rotation timers; listing the monitors has a cost.
 const ROTATION_CHECK_INTERVAL: Duration = Duration::from_secs(10);
@@ -140,12 +166,22 @@ impl Drop for ComApartmentGuard {
     }
 }
 
+#[cfg(windows)]
+type PreviewRequest = (
+    wry::http::Request<Vec<u8>>,
+    String,
+    wry::RequestAsyncResponder,
+);
+
 /// Active WebView2 UI window session.
 ///
 /// Field drop order is critical: `webview` MUST drop before `_web_context` and `window` so
-/// WebView2 detaches cleanly before the parent Win32 HWND is destroyed. Dropping `UiSession`
-/// frees 100% of UI browser memory while the tray icon and live wallpaper worker remain running.
+/// WebView2 detaches before the parent HWND. Browser process exit is asynchronous.
 struct UiSession {
+    #[cfg(windows)]
+    preview_queue: Option<Arc<mpsc::SyncSender<PreviewRequest>>>,
+    #[cfg(windows)]
+    cancel: Arc<AtomicBool>,
     webview: Rc<WebView>,
     _web_context: WebContext,
     window: UiWindow,
@@ -163,7 +199,8 @@ fn ui_webview_data_dir() -> PathBuf {
         tracing::warn!("HOME is not set; keeping web view data under the temporary directory");
         std::env::temp_dir()
     });
-    base.join("frame-rust").join("ui-webview")
+    base.join(frame_scene::profile::data_dir())
+        .join("ui-webview")
 }
 
 #[cfg(windows)]
@@ -171,11 +208,17 @@ fn ui_webview_data_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("frame-rust").join("webview-ui")
+    base.join(frame_scene::profile::data_dir())
+        .join("webview-ui")
 }
 
 impl Drop for UiSession {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.preview_queue.is_some() {
+            self.cancel.store(true, Ordering::Release);
+            self.preview_queue = None;
+        }
         // Release the `Rc<WebView>` clone held by `window` before `self.webview` drops.
         self.window.clear_live_resize_handler();
     }
@@ -197,11 +240,16 @@ const UI_BROWSER_ARGS: &str = "\
 impl UiSession {
     fn open(
         previews: PreviewRegistry,
+        #[cfg(windows)] tasks: &mut crate::lifecycle::Tasks,
         language: Arc<RwLock<String>>,
         ipc_inbox: Arc<Mutex<Vec<UiRequest>>>,
         devtools: bool,
     ) -> Result<Self, String> {
-        let window = UiWindow::new(concat!("frame-rust ", env!("CARGO_PKG_VERSION")), 1360, 860)?;
+        let window = UiWindow::new(
+            &format!("{} {}", profile::namespace(), env!("CARGO_PKG_VERSION")),
+            1360,
+            860,
+        )?;
         let (w, h) = window.client_size();
         let bounds = Rect {
             position: PhysicalPosition::new(0, 0).into(),
@@ -248,6 +296,7 @@ impl UiSession {
                             .collect();
                         if !str_paths.is_empty()
                             && let Ok(mut guard) = ipc_for_drop.lock()
+                            && (profile::active().is_none() || guard.len() < 64)
                         {
                             guard.push(picker::drop_request(str_paths));
                         }
@@ -256,27 +305,85 @@ impl UiSession {
                 }
                 true
             })
-            .with_ipc_handler(
-                move |req| match serde_json::from_str::<UiRequest>(req.body()) {
+            .with_ipc_handler(move |req| {
+                if profile::active().is_some()
+                    && !crate::protocol::trusted_dev_message(
+                        &req.uri().to_string(),
+                        req.body().len(),
+                    )
+                {
+                    return;
+                }
+                match serde_json::from_str::<UiRequest>(req.body()) {
                     #[cfg(target_os = "linux")]
                     _ if !is_trusted_ui_url(&req.uri().to_string()) => {
                         tracing::warn!("ignoring UI IPC from an untrusted page");
                     }
                     Ok(parsed) => {
-                        if let Ok(mut guard) = ipc_inbox.lock() {
+                        if let Ok(mut guard) = ipc_inbox.lock()
+                            && (profile::active().is_none() || guard.len() < 64)
+                        {
                             guard.push(parsed);
                         }
                     }
                     Err(err) => {
-                        tracing::warn!("ignoring malformed UI IPC payload: {err}");
+                        tracing::warn!(
+                            "ignoring malformed UI IPC at line {}, column {}",
+                            err.line(),
+                            err.column()
+                        );
                     }
-                },
-            )
-            .with_url(UI_ENTRY_URL);
+                }
+            })
+            .with_url(if profile::active().is_some() {
+                crate::protocol::DEV_ENTRY
+            } else {
+                UI_ENTRY_URL
+            });
 
         #[cfg(windows)]
+        let webview = if profile::active().is_some() {
+            webview
+                .with_navigation_handler(|url| url == crate::protocol::DEV_ENTRY)
+                .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+        } else {
+            webview
+        };
+
+        #[cfg(windows)]
+        let (preview_queue, queue, cancel) = {
+            // One bounded worker per open development window. The WebView callback
+            // holds only a weak sender so it cannot keep the receiver alive on close.
+            let cancel = Arc::new(AtomicBool::new(false));
+            let sender = profile::active().map(|_| {
+                let (tx, rx) = preview_channel::<PreviewRequest>();
+                let mut registry = previews.clone();
+                registry.cancel = cancel.clone();
+                tasks.spawn(move || {
+                    while let Ok((req, code, responder)) = rx.recv() {
+                        if registry.cancel.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let response = serve_ui_request(&registry, &code, &req);
+                        if registry.cancel.load(Ordering::Acquire) {
+                            break;
+                        }
+                        responder.respond(response);
+                    }
+                });
+                Arc::new(tx)
+            });
+            let queue = sender.as_ref().map(Arc::downgrade);
+            (sender, queue, cancel)
+        };
+        #[cfg(windows)]
         let webview = webview.with_asynchronous_custom_protocol(
-            UI_PROTOCOL_SCHEME.to_string(),
+            if profile::active().is_some() {
+                "halcyonui"
+            } else {
+                UI_PROTOCOL_SCHEME
+            }
+            .to_string(),
             move |_id, req, responder| {
                 let code = language
                     .read()
@@ -284,7 +391,17 @@ impl UiSession {
                     .map_or_else(|| "en".to_string(), |guard| guard.clone());
                 // A folder preview can read hundreds of megabytes or build a video thumbnail;
                 // the window must not wait for that.
-                if req.uri().path().starts_with("/browse/") {
+                if let Some(queue) = &queue
+                    && (req.uri().path().starts_with("/browse/")
+                        || req.uri().path().starts_with("/preview/"))
+                {
+                    if let Some(sender) = queue.upgrade()
+                        && let Err(mpsc::TrySendError::Full((_, _, responder))) =
+                            sender.try_send((req, code, responder))
+                    {
+                        responder.respond(crate::protocol::not_found("Preview queue full"));
+                    }
+                } else if req.uri().path().starts_with("/browse/") {
                     let previews = previews.clone();
                     std::thread::spawn(move || {
                         responder.respond(serve_ui_request(&previews, &code, &req));
@@ -327,6 +444,10 @@ impl UiSession {
         }));
 
         Ok(Self {
+            #[cfg(windows)]
+            preview_queue,
+            #[cfg(windows)]
+            cancel,
             webview,
             _web_context: web_context,
             window,
@@ -555,6 +676,10 @@ pub struct UiApp {
     library: Vec<UiWallpaperItem>,
     scanned_roots: Vec<String>,
     previews: PreviewRegistry,
+    #[cfg(windows)]
+    resources: orchestration::Resources,
+    tasks: crate::lifecycle::Tasks,
+    download_cancel: Arc<AtomicBool>,
     supervisor: WallpaperSupervisor,
     tray: Option<SystemTrayIcon>,
     #[cfg(windows)]
@@ -704,7 +829,7 @@ fn tray_labels_for_language(language: &str) -> TrayLabels {
 impl UiApp {
     /// Initializes persistent settings, scans the wallpaper library, registers the system tray,
     /// and optionally opens the UI window and resumes the saved wallpaper.
-    pub fn start(config: UiAppConfig) -> Result<Self, String> {
+    pub fn start(mut config: UiAppConfig) -> Result<Self, String> {
         let _ = enable_per_monitor_dpi_awareness();
         let com = ComApartmentGuard::init_sta();
         let config_path = config
@@ -712,13 +837,20 @@ impl UiApp {
             .clone()
             .unwrap_or_else(AppSettings::default_path);
         let (mut settings, recovered_from) = AppSettings::load_or_recover(&config_path)?;
+        if profile::active().is_some() {
+            config.auto_resume &= settings.resume_on_launch;
+        }
         if settings.language == "auto" {
             settings.language = detect_system_language().to_string();
-            let _ = settings.save(&config_path);
+            let saved = settings.save(&config_path);
+            if profile::active().is_some() {
+                saved?;
+            }
         }
         // Reconcile displayed auto-start toggle with live HKCU Run + StartupApproved state
         // (read-only unless an existing Run entry points to a deleted moved/old `.exe`).
-        settings.start_with_windows = crate::autostart::reconcile_autostart_on_launch();
+        settings.start_with_windows =
+            profile::active().is_none() && crate::autostart::reconcile_autostart_on_launch();
         crate::youtube::set_proxy(&settings.youtube_proxy);
         let previews = PreviewRegistry::default();
         let language = Arc::new(RwLock::new(settings.language.clone()));
@@ -729,10 +861,16 @@ impl UiApp {
             supervisor.worker_executable(),
         );
         let tray = SystemTrayIcon::new_with_ui_and_icon_and_labels(
-            "frame-rust",
+            profile::namespace(),
             Some(TRAY_LOGO_PNG),
             tray_labels_for_language(&settings.language),
         )
+        .inspect_err(|e| {
+            if profile::active().is_some() {
+                tracing::warn!("Tray unavailable, opening manager window: {e}");
+                config.start_minimized = false;
+            }
+        })
         .ok();
         let ipc_inbox = Arc::new(Mutex::new(Vec::new()));
         let (workshop_tx, workshop_rx) = mpsc::channel();
@@ -751,16 +889,15 @@ impl UiApp {
         let ws_dir = detect_workshop_dir(settings.we_assets_override.as_deref());
         let we_installed = ws_dir.is_some()
             || frame_scene::resolve_we_assets_dir(settings.we_assets_override.as_deref()).is_some();
-        let watcher = WorkshopFolderWatcher::new(ws_dir);
-        // A run that ends by itself is a test run.
-        let check_updates_online = config.max_seconds.is_none();
-        let accent = read_windows_accent_palette();
-
-        let hotkeys = if settings.global_hotkeys_enabled {
-            GlobalHotkeys::register_default().ok()
-        } else {
+        // The development coordinator starts its watcher only in Normal mode.
+        let watcher = WorkshopFolderWatcher::new(if profile::active().is_some() {
             None
-        };
+        } else {
+            ws_dir
+        });
+        // A run that ends by itself is a test run.
+        let check_updates_online = profile::active().is_none() && config.max_seconds.is_none();
+        let accent = read_windows_accent_palette();
 
         let mut app = Self {
             config,
@@ -773,11 +910,15 @@ impl UiApp {
             library: Vec::new(),
             scanned_roots: Vec::new(),
             previews,
+            #[cfg(windows)]
+            resources: Default::default(),
+            tasks: Default::default(),
+            download_cancel: Arc::default(),
             supervisor,
             tray,
             #[cfg(windows)]
             icons,
-            hotkeys,
+            hotkeys: None,
             playlist_cursors: BTreeMap::new(),
             playlist_last_cycles: BTreeMap::new(),
             shuffle_nonce: 0,
@@ -834,6 +975,8 @@ impl UiApp {
             running: true,
             _com: com,
         };
+        #[cfg(windows)]
+        app.init_resources();
         app.sync_global_hotkeys();
         app.sync_tray_playlists();
 
@@ -844,7 +987,7 @@ impl UiApp {
                 kind: "error".into(),
                 message: app.tr_ui_fmt(
                     "toast.settingsRecovered",
-                    "Settings were damaged and have been reset. The old file is at {path}",
+                    "Settings were damaged and have been recovered. The old file is at {path}",
                     &[("path", path.as_str())],
                 ),
             });
@@ -854,10 +997,15 @@ impl UiApp {
         if app.config.max_seconds.is_none() {
             app.trial.clear_leftovers();
         }
-        app.rescan_library();
-        trim_process_working_set();
+        if !app.suspended() {
+            app.rescan_library();
+        }
+        if profile::active().is_none() {
+            trim_process_working_set();
+        }
         // Chosen before the resume below, so that the old wallpaper is not loaded first.
         if app.config.auto_resume
+            && !app.wallpaper_blocked()
             && app.settings.playlist_change_on_start
             && !app.settings.wallpapers_stopped
             && !app.settings.monitors.is_empty()
@@ -873,7 +1021,7 @@ impl UiApp {
         #[cfg(target_os = "linux")]
         crate::linux::monitors::watch();
 
-        if app.config.auto_resume {
+        if app.config.auto_resume && !app.wallpaper_blocked() {
             let had_assignments = !app.settings.monitors.is_empty();
             let resumed_ok = app.try_auto_resume();
             tracing::info!(
@@ -890,7 +1038,7 @@ impl UiApp {
 
         app.sync_tray_tooltip();
 
-        if !app.config.start_minimized {
+        if !app.config.start_minimized && !app.suspended() {
             app.open_or_focus_window()?;
         }
 
@@ -964,9 +1112,15 @@ impl UiApp {
                                 ),
                             );
                         }
-                        tracing::info!("closing UI window to system tray (0 MB UI RAM)");
+                        tracing::info!("closing UI window to system tray");
                         self.session = None;
-                        trim_process_working_set();
+                        if profile::active().is_some() {
+                            // A retired WebView can only post to its own, disconnected inbox.
+                            self.ipc_inbox = Arc::default();
+                        }
+                        if profile::active().is_none() {
+                            trim_process_working_set();
+                        }
                     } else {
                         tracing::info!("window closed without minimizing to tray; exiting");
                         self.running = false;
@@ -978,6 +1132,22 @@ impl UiApp {
                 pump_thread_messages();
             }
 
+            if !self.running && profile::active().is_some() {
+                break;
+            }
+            // Exit and resource controls have priority over queued browser work.
+            let tray_cmds = self
+                .tray
+                .as_mut()
+                .map(SystemTrayIcon::poll_commands)
+                .unwrap_or_default();
+            #[cfg(windows)]
+            if profile::active().is_some() {
+                if tray_cmds.contains(&TrayCommand::Exit) {
+                    break;
+                }
+                self.poll_policy();
+            }
             // 2. Drain IPC messages from WebView2.
             let pending_ipc: Vec<UiRequest> = self
                 .ipc_inbox
@@ -985,18 +1155,27 @@ impl UiApp {
                 .map(|mut g| std::mem::take(&mut *g))
                 .unwrap_or_default();
             for req in pending_ipc {
+                if self.suspended() || !self.running {
+                    break;
+                }
                 self.handle_ipc(req);
             }
-            self.poll_picker();
+            self.tasks.reap();
+            if !self.suspended() {
+                self.poll_picker();
+            }
 
             // 3. Poll system tray menu commands and global hotkeys.
-            let tray_cmds = self
-                .tray
-                .as_mut()
-                .map(SystemTrayIcon::poll_commands)
-                .unwrap_or_default();
             for cmd in tray_cmds {
                 self.handle_tray(cmd);
+            }
+            if !self.running {
+                break;
+            }
+            #[cfg(windows)]
+            if self.suspended() {
+                self.wait_suspended();
+                continue;
             }
             let hotkey_acts = self
                 .hotkeys
@@ -1004,6 +1183,9 @@ impl UiApp {
                 .map(GlobalHotkeys::poll_actions)
                 .unwrap_or_default();
             for act in hotkey_acts {
+                if self.wallpaper_blocked() {
+                    continue;
+                }
                 match act {
                     HotkeyAction::TogglePause => self.handle_tray(TrayCommand::TogglePause),
                     HotkeyAction::ToggleMute => self.handle_tray(TrayCommand::ToggleMute),
@@ -1238,7 +1420,9 @@ impl UiApp {
             while let Ok(upd) = self.update_rx.try_recv() {
                 self.receive_update_check(upd);
             }
-            self.tick_upkeep();
+            if self.background_enabled() {
+                self.tick_upkeep();
+            }
             let mut latest_prog: Option<UpdateDownloadProgress> = None;
             while let Ok(p) = self.update_progress_rx.try_recv() {
                 latest_prog = Some(p);
@@ -1278,7 +1462,7 @@ impl UiApp {
             } else {
                 Duration::from_secs(10)
             };
-            if last_workshop_watch.elapsed() >= watch_interval {
+            if self.background_enabled() && last_workshop_watch.elapsed() >= watch_interval {
                 last_workshop_watch = Instant::now();
                 let newly_sub = self.watcher.poll_newly_subscribed();
                 if !newly_sub.is_empty() && self.session.is_some() {
@@ -1337,7 +1521,13 @@ impl UiApp {
             }
 
             // 6. Automatic per-display / global Playlist rotation when enabled in Settings (#78).
-            if !self.supervisor.is_paused() && !self.trying() {
+            if !self.wallpaper_blocked()
+                && !self.supervisor.is_paused()
+                && !self.trying()
+                && (profile::active().is_none()
+                    || self.config.auto_resume
+                    || self.supervisor.active_path().is_some())
+            {
                 self.rotate_due_displays();
             }
 
@@ -1410,7 +1600,8 @@ impl UiApp {
                 } else {
                     self.push_state_to_ui(None);
                 }
-            } else if let Some((attempt, due)) = self.pending_auto_resume
+            } else if !self.wallpaper_blocked()
+                && let Some((attempt, due)) = self.pending_auto_resume
                 && !self.trying()
                 && Instant::now() >= due
             {
@@ -1499,22 +1690,45 @@ impl UiApp {
 
         // Strict teardown order: cancel external subprocesses -> destroy WebView2 UI ->
         // unregister hotkeys -> remove tray -> stop workers -> release single-instance mutex.
+        #[cfg(windows)]
+        self.stop_sampler();
+        self.download_cancel.store(true, Ordering::Release);
         self.yt_probe_cancel.store(true, Ordering::Release);
         self.yt_dl_cancel.store(true, Ordering::Release);
         self.session = None;
-        self.hotkeys = None;
+        let _ = self
+            .hotkeys
+            .dispatch(ModuleCommand::Shutdown, GlobalHotkeys::register_default);
         self.tray = None;
         #[cfg(windows)]
         self.icons.show();
         self.drop_trial();
+        self.picker = Default::default();
+        if profile::active().is_some() && !self.tasks.drain(Duration::from_millis(750)) {
+            tracing::warn!("Background work still draining at exit")
+        }
+        #[cfg(windows)]
+        if profile::active().is_some()
+            && let Err(e) = self.supervisor.unload()
+        {
+            tracing::error!("Exit teardown: {e}")
+        }
         self.supervisor.stop();
+        #[cfg(windows)]
+        if profile::active().is_some() {
+            self.finish_sampler_shutdown();
+        }
         self.delete_doomed();
-        self.single_instance = None;
+        if profile::active().is_none() {
+            self.single_instance = None;
+        }
 
         // If shutting down for an auto-update, spawn the detached MSI upgrade helper AFTER all
         // workers, UI handles, and mutexes are released so `msiexec` overwrites cleanly and
         // automatically relaunches the upgraded `frame-rust.exe`.
-        if let Some(msi_path) = self.pending_update_msi.take() {
+        if profile::active().is_none()
+            && let Some(msi_path) = self.pending_update_msi.take()
+        {
             let current_exe = std::env::current_exe().ok();
             if let Err(err) =
                 launch_detached_msi_upgrade(&msi_path, std::process::id(), current_exe.as_deref())
@@ -1705,6 +1919,9 @@ impl UiApp {
     }
 
     fn try_auto_resume(&mut self) -> bool {
+        if self.wallpaper_blocked() {
+            return false;
+        }
         if self.settings.wallpapers_stopped {
             return true;
         }
@@ -1750,8 +1967,13 @@ impl UiApp {
             session.window.focus();
             return Ok(());
         }
+        if profile::active().is_some() {
+            self.ipc_inbox = Arc::default();
+        }
         let session = UiSession::open(
             self.previews.clone(),
+            #[cfg(windows)]
+            &mut self.tasks,
             Arc::clone(&self.language),
             Arc::clone(&self.ipc_inbox),
             self.config.devtools,
@@ -1902,6 +2124,23 @@ impl UiApp {
             .to_string(),
         };
         if let Some(ref mut tray) = self.tray {
+            let tip = if let Some(p) = profile::active() {
+                tip.replace("frame-rust", &p.namespace)
+            } else {
+                tip
+            };
+            #[cfg(windows)]
+            let tip = if profile::active().is_some() {
+                if self.resources.draining {
+                    "Halcyon - waiting for cancellation".into()
+                } else if self.resources.failed {
+                    "Halcyon - teardown or restore failed".into()
+                } else {
+                    format!("{:?} - {tip}", self.resources.mode)
+                }
+            } else {
+                tip
+            };
             tray.update_status(paused, muted, &tip);
         }
     }
@@ -1974,6 +2213,15 @@ impl UiApp {
     }
 
     fn handle_tray(&mut self, cmd: TrayCommand) {
+        if self.suspended() && cmd != TrayCommand::Exit {
+            if let Some(t) = &self.tray {
+                t.notify("Halcyon suspended", "Choose Resume to continue")
+            }
+            return;
+        }
+        if self.wallpaper_blocked() && !matches!(cmd, TrayCommand::OpenUi | TrayCommand::Exit) {
+            return;
+        }
         match cmd {
             TrayCommand::OpenUi => {
                 if let Err(err) = self.open_or_focus_window() {
@@ -2062,7 +2310,49 @@ impl UiApp {
     }
 
     fn handle_ipc(&mut self, req: UiRequest) {
+        if !crate::ipc::allowed(&req, profile::active().is_some()) {
+            return;
+        }
+        if !self.background_enabled()
+            && matches!(
+                &req,
+                UiRequest::FetchExternalSource { .. }
+                    | UiRequest::FetchWorkshop { .. }
+                    | UiRequest::TryExternalWallpaper { .. }
+                    | UiRequest::DownloadExternalWallpaper { .. }
+                    | UiRequest::CheckYtdlp
+                    | UiRequest::ProbeYouTubeUrl { .. }
+                    | UiRequest::DownloadYouTubeWallpaper { .. }
+                    | UiRequest::AddYouTubeStream { .. }
+                    | UiRequest::InstallCatalogItem { .. }
+                    | UiRequest::TryCatalogItem { .. }
+            )
+        {
+            self.push_state_to_ui(Some(UiToast {
+                kind: "info".into(),
+                message: "Enable background work in Normal mode to use this service".into(),
+            }));
+            return;
+        }
         match req {
+            UiRequest::Performance { command } => {
+                #[cfg(windows)]
+                self.control(command);
+                #[cfg(target_os = "linux")]
+                let _ = command;
+            }
+            UiRequest::SetResumeOnLaunch { enabled } => {
+                let previous = self.settings.resume_on_launch;
+                self.settings.resume_on_launch = enabled;
+                let toast = self.settings.save(&self.config_path).err().map(|message| {
+                    self.settings.resume_on_launch = previous;
+                    UiToast {
+                        kind: "error".into(),
+                        message,
+                    }
+                });
+                self.push_state_to_ui(toast);
+            }
             UiRequest::Bootstrap => {
                 let toast = self.startup_toast.take();
                 self.push_state_to_ui(toast);
@@ -2151,6 +2441,8 @@ impl UiApp {
                 }
             }
             UiRequest::StopWallpaper => {
+                #[cfg(windows)]
+                self.forget_layout();
                 self.drop_trial();
                 self.supervisor.stop();
                 // Remembered, or the next start would bring the wallpaper back.
@@ -3006,7 +3298,8 @@ impl UiApp {
                     self.settings.close_to_tray = ct;
                 }
                 let mut autostart_err: Option<String> = None;
-                if let Some(sw) = start_with_windows
+                if profile::active().is_none()
+                    && let Some(sw) = start_with_windows
                     && (sw || sw != self.settings.start_with_windows)
                 {
                     match crate::autostart::set_autostart_enabled(sw) {
@@ -3021,7 +3314,7 @@ impl UiApp {
                     self.settings.sync_windows_lockscreen = sl;
                 }
                 if let Some(upd_chk) = check_for_updates {
-                    self.settings.check_for_updates = upd_chk;
+                    self.settings.check_for_updates = profile::active().is_none() && upd_chk;
                 }
                 if let Some(mins) = playlist_interval_minutes {
                     self.set_playlist_interval(mins);
@@ -3037,7 +3330,12 @@ impl UiApp {
                 }
                 if let Some(proxy) = youtube_proxy {
                     let proxy = proxy.trim();
-                    if proxy.is_empty() || frame_scene::http_proxy(proxy).is_some() {
+                    let valid = if profile::active().is_some() {
+                        profile::valid_proxy(proxy)
+                    } else {
+                        proxy.is_empty() || frame_scene::http_proxy(proxy).is_some()
+                    };
+                    if valid {
                         self.settings.youtube_proxy = proxy.to_string();
                     } else {
                         autostart_err = autostart_err.or_else(|| {
@@ -3173,7 +3471,8 @@ impl UiApp {
                     self.settings.close_to_tray = v;
                 }
                 let mut autostart_err: Option<String> = None;
-                if let Some(sw) = start_with_windows
+                if profile::active().is_none()
+                    && let Some(sw) = start_with_windows
                     && (sw || sw != self.settings.start_with_windows)
                 {
                     match crate::autostart::set_autostart_enabled(sw) {
@@ -3279,7 +3578,7 @@ impl UiApp {
                 let tx = self.external_tx.clone();
                 let installed_ids: BTreeSet<String> =
                     self.library.iter().map(|w| w.id.clone()).collect();
-                std::thread::spawn(move || {
+                self.tasks.spawn(move || {
                     let result = fetch_external_source_page(&query, &installed_ids);
                     let _ = tx.send(result);
                     // Show the page now, not at the loop's next timed wake-up.
@@ -3295,17 +3594,24 @@ impl UiApp {
                 let ptx = self.external_dl_prog_tx.clone();
                 let id = item.id.clone();
                 let title = item.title.clone();
-                std::thread::spawn(move || {
-                    let result = download_external_wallpaper_with_progress(&item, |prog| {
-                        let _ = ptx.send(prog);
-                    });
+                let cancel = self.download_cancel.clone();
+                self.tasks.spawn(move || {
+                    let result = download_external_wallpaper_into(
+                        &external_downloads_dir(),
+                        &item,
+                        &cancel,
+                        |prog| {
+                            let _ = ptx.send(prog);
+                        },
+                    );
                     let _ = tx.send(ExternalDownloadOutcome { id, title, result });
                 });
             }
             UiRequest::CheckYtdlp => {
                 let tx = self.yt_status_tx.clone();
-                std::thread::spawn(move || {
-                    let status = check_ytdlp_status();
+                let token = self.download_cancel.clone();
+                self.tasks.spawn(move || {
+                    let status = check_status_until(Some(&token));
                     let _ = tx.send(status);
                 });
             }
@@ -3316,7 +3622,7 @@ impl UiApp {
                 let cancel = Arc::new(AtomicBool::new(false));
                 self.yt_probe_cancel = Arc::clone(&cancel);
                 let tx = self.yt_probe_tx.clone();
-                std::thread::spawn(move || {
+                self.tasks.spawn(move || {
                     let res = probe_youtube_url(&url, Some(&cancel));
                     if !cancel.load(Ordering::Acquire) {
                         let _ = tx.send(res);
@@ -3350,7 +3656,7 @@ impl UiApp {
                     let tx = self.yt_dl_tx.clone();
                     let ptx = self.yt_dl_prog_tx.clone();
                     self.yt_task_active = true;
-                    std::thread::spawn(move || {
+                    self.tasks.spawn(move || {
                         let outcome =
                             download_youtube_wallpaper_with_progress(&req, &cancel, |p| {
                                 let _ = ptx.send(p);
@@ -3385,7 +3691,7 @@ impl UiApp {
                     self.yt_dl_cancel = Arc::clone(&cancel);
                     let tx = self.yt_dl_tx.clone();
                     self.yt_task_active = true;
-                    std::thread::spawn(move || {
+                    self.tasks.spawn(move || {
                         let outcome = save_youtube_stream_wallpaper(&req, &cancel);
                         let _ = tx.send(outcome);
                     });
@@ -3744,7 +4050,7 @@ impl UiApp {
                 let tx = self.workshop_tx.clone();
                 let installed_ids: BTreeSet<String> =
                     self.library.iter().map(|w| w.id.clone()).collect();
-                std::thread::spawn(move || {
+                self.tasks.spawn(move || {
                     let result = fetch_workshop_page(&query, &installed_ids);
                     let _ = tx.send(result);
                     // Show the page now, not at the loop's next timed wake-up.
@@ -3846,7 +4152,7 @@ impl UiApp {
                         "Checking GitHub Releases for updates…",
                     ),
                 }));
-                std::thread::spawn(move || {
+                self.tasks.spawn(move || {
                     let res = check_for_updates();
                     let _ = tx.send(res);
                 });
@@ -3877,7 +4183,7 @@ impl UiApp {
                     let tx = self.install_update_tx.clone();
                     let ptx = self.update_progress_tx.clone();
                     let found = self.latest_update.clone();
-                    std::thread::spawn(move || {
+                    self.tasks.spawn(move || {
                         // A newer release may have come out since the one on screen was found.
                         let target = newest_installer(found, check_for_updates());
                         let target = target.as_ref();
@@ -3963,12 +4269,24 @@ impl UiApp {
     }
 
     fn sync_global_hotkeys(&mut self) {
-        if self.settings.global_hotkeys_enabled {
-            if self.hotkeys.is_none() {
-                self.hotkeys = GlobalHotkeys::register_default().ok();
+        if let Err(e) = self.hotkeys.dispatch(
+            ModuleCommand::SetEnabled(
+                self.settings.global_hotkeys_enabled && self.shortcuts_enabled(),
+            ),
+            GlobalHotkeys::register_default,
+        ) {
+            tracing::warn!("Hotkey registration failed: {e}");
+            if profile::active().is_some() {
+                let message = format!("Global shortcuts unavailable: {e}");
+                if self.session.is_none() {
+                    self.startup_toast = Some(UiToast {
+                        kind: "error".into(),
+                        message,
+                    });
+                } else {
+                    self.save_error.replace(Some(message));
+                }
             }
-        } else {
-            self.hotkeys = None;
         }
         #[cfg(windows)]
         if let Some(hotkeys) = self.hotkeys.as_mut() {
@@ -4599,6 +4917,41 @@ fn toast_with_save_error(toast: Option<UiToast>, save_error: Option<String>) -> 
         }),
         (toast, None) => toast,
     }
+}
+
+#[cfg(windows)]
+fn preview_channel<T>() -> (mpsc::SyncSender<T>, mpsc::Receiver<T>) {
+    mpsc::sync_channel(64)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn stalled_preview_bounds_admission_and_releases_queue() {
+    let (tx, rx) = preview_channel();
+    let mut tasks = crate::lifecycle::Tasks::default();
+    let (entered, wait) = mpsc::channel();
+    let (release, stall) = mpsc::channel();
+    let token = Arc::new(());
+    tx.try_send(token.clone()).unwrap();
+    tasks.spawn(move || {
+        let _active = rx.recv().unwrap();
+        entered.send(()).unwrap();
+        stall.recv().unwrap();
+        // Simulate cancellation noticed after a blocked callback returns.
+    });
+    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    for _ in 0..64 {
+        tx.try_send(token.clone()).unwrap();
+    }
+    assert!(matches!(
+        tx.try_send(token.clone()),
+        Err(mpsc::TrySendError::Full(_))
+    ));
+    drop(tx);
+    assert!(!tasks.drain(Duration::ZERO));
+    release.send(()).unwrap();
+    assert!(tasks.drain(Duration::from_secs(5)));
+    assert_eq!(Arc::strong_count(&token), 1);
 }
 
 #[cfg(test)]

@@ -135,7 +135,8 @@ fn media_webview_data_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("frame-rust").join("webview-media")
+    base.join(frame_scene::profile::data_dir())
+        .join("webview-media")
 }
 
 /// Returns `true` if `path` has a `.gif` extension.

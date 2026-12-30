@@ -612,6 +612,13 @@ fn video_mime(path: &Path) -> &'static str {
 /// Answers `browse/<session>/<index>/<thumb|full|media>` (`rest` follows `browse/`).
 #[must_use]
 pub fn serve(registry: &BrowseRegistry, rest: &str) -> Response<Cow<'static, [u8]>> {
+    serve_until(registry, rest, &AtomicBool::new(false))
+}
+pub(crate) fn serve_until(
+    registry: &BrowseRegistry,
+    rest: &str,
+    cancel: &AtomicBool,
+) -> Response<Cow<'static, [u8]>> {
     let answer = || {
         let mut parts = rest.split('/');
         let session = parts.next()?.parse().ok()?;
@@ -624,7 +631,7 @@ pub fn serve(registry: &BrowseRegistry, rest: &str) -> Response<Cow<'static, [u8
             "thumb" => {
                 let path = registry.resolve(session, index, FileRole::Preview)?;
                 let key = format!("br_{:016x}", fnv(&normalize_wallpaper_key(&path)));
-                let jpeg = crate::protocol::load_or_build_thumbnail(&key, &path)?;
+                let jpeg = crate::protocol::load_or_build_thumbnail(&key, &path, cancel)?;
                 Some(response(StatusCode::OK, "image/jpeg", jpeg))
             }
             "full" => {
