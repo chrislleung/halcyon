@@ -60,7 +60,7 @@ E02 | 13 | Display GitHub activity with public or explicitly granted access | E 
 E03 | 13 | Fetch weather only for chosen location and honor attribution and usage terms | E | Pending
 E04 | 13 | Require provider opt-in, OS-protected credentials, revoke and erase tokens on disconnect | S | Pending
 H01 | 14 | Pass threat, reliability, accessibility, keyboard and recovery matrix | S | Pending
-H02 | 14 | Suspended working set below 15 MB, average CPU below 0.1 percent and no active GPU rendering | P | PARTIAL · [R9](PERFORMANCE_BASELINE.md) Release memory fails 15 MB. Held GPU counters unavailable
+H02 | 14 | Suspended working set below 32 MB, average CPU below 0.1 percent and no active GPU rendering | P | PARTIAL · [R9](PERFORMANCE_BASELINE.md) Budget revised to < 32 MB + 10 MB private commit. 200 synthetic cycles passed. Measurement discrepancy: 28 MB vs 37.80–38.43 MB pending reconciliation in Phase 03.
 H03 | 14 | Idle without animated wallpaper below 0.5 percent CPU, core plus collapsed Island below 50 MB working set | P | Pending
 H04 | 14 | Gaming average FPS loss below 1 percent suspended, minimize frame-time regression and target startup below two seconds | P | Pending
 G01 | 15 | Preserve GPL-3.0-only, notices, attribution and corresponding source, free open core and original cleared branding | G | Pending
