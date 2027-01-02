@@ -1,3 +1,100 @@
+<h1 align="center">Halcyon</h1>
+
+<p align="center"><b>A lightweight, Rust-first desktop customization and productivity platform for Windows 11.</b><br />
+Built on the open-source <a href="https://github.com/aliumutidiz/frame-rust">frame-rust</a> wallpaper engine, with resource efficiency and local-first operation at its core.</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Rust-2024-000000?logo=rust" alt="Rust 2024" />
+  <img src="https://img.shields.io/badge/Windows-11-0078D4" alt="Windows 11" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-blue" alt="GPL-3.0-only" /></a>
+  <a href="https://github.com/chrislleung/halcyon/tree/develop"><img src="https://img.shields.io/badge/status-active%20development-orange" alt="Active development" /></a>
+</p>
+
+<p align="center">
+  <a href="#halcyon-development">Development</a> ·
+  <a href="#engineering-results">Engineering results</a> ·
+  <a href="#roadmap">Roadmap</a> ·
+  <a href="#frame-rust-upstream-documentation">Upstream documentation</a>
+</p>
+
+## About Halcyon
+
+Halcyon extends frame-rust beyond animated wallpapers into a modular desktop environment that combines native desktop overlays, widgets, personalization and productivity tools. The goal is to keep the native Windows desktop intact while making additional functionality opt-in, lightweight and easy to suspend when resources are needed elsewhere.
+
+- **Performance first:** independent module lifecycles, adaptive resource policies, and manual or automatic suspension instead of permanently active background features.
+- **Native-first:** Rust and Windows APIs for core functionality, avoiding Electron and unnecessary per-widget browser processes.
+- **Local-first:** no mandatory account, telemetry or Halcyon cloud backend; optional integrations are designed around explicit consent.
+- **Upstream compatibility:** retain frame-rust's wallpaper management, supported formats and existing controls wherever practical.
+
+## Halcyon development
+
+The public [`develop` branch](https://github.com/chrislleung/halcyon/tree/develop) contains Halcyon's integration work. The default branch retains the upstream code baseline plus this project introduction. Halcyon is an independent extension under active development, not an official frame-rust release.
+
+| Area | Current status |
+| --- | --- |
+| Modular foundation | Development profiles, isolation and architecture established; remaining verification tracked |
+| Resource orchestration | Implemented in development: Normal, Eco and Suspended modes, timed/manual holds, configurable foreground application and resource policies |
+| Wallpaper lifecycle | Adapter and supervisor integration, worker teardown and recovery, automated lifecycle tests; conditional development acceptance |
+| Dynamic Island | Native Win32 overlay, compact/notch layouts and expanded interactions in development; not yet in the published integration branch |
+| Widgets and dashboard | Upcoming modular widget host, shared providers and configurable layouts |
+
+Resource orchestration is designed to release wallpaper workers when suspended and restore the saved configuration on resume. Eco mode caps active wallpaper workers at 15 FPS and requests reduced rendering quality, with behavior dependent on wallpaper type. Physical power transitions, real wallpaper workload reclamation and broader hardware validation remain outstanding.
+
+### Engineering results
+
+Documented development measurements as of December 30, 2026:
+
+| Metric | Result |
+| --- | ---: |
+| Phase 03 automated tests passing | 600 |
+| Phase 02 synthetic lifecycle soak cycles completed | 200 |
+| Suspended standalone manager working set | 26.86 MB |
+| Suspended standalone manager private commit | 7.60 MB |
+
+The memory figures apply to the standalone manager, not the entire process tree or an active wallpaper workload. Phase 02 and 03 have conditional development acceptance; these results do not establish production readiness. See the [engineering progress](https://github.com/chrislleung/halcyon/blob/develop/docs/halcyon/PROGRESS.md), [benchmark methodology](https://github.com/chrislleung/halcyon/blob/develop/docs/halcyon/PHASE_03_BENCHMARK_HANDOFF.md) and [performance budgets](https://github.com/chrislleung/halcyon/blob/develop/docs/halcyon/PERFORMANCE_BUDGET.md) for scope and limitations.
+
+## Roadmap
+
+| Planned area | Scope |
+| --- | --- |
+| Dynamic Island | Native overlay with multiple visual styles, DPI-aware rendering and accessible expansion |
+| Widget system | Dashboard, launcher, shared data providers and independently managed widget lifecycles |
+| Personalization | Theme presets, desktop pinning and per-monitor layouts |
+| Monitoring and media | System resource monitoring, media controls and device information |
+| Productivity | Local notes, tasks, clipboard, file shelf and application launcher |
+| Desktop integration | Notifications, taskbar and dock enhancements, subject to Windows platform constraints |
+| Release hardening | Reliability, accessibility, gaming performance, security, packaging and rollback |
+
+Longer-term explorations include Canvas LMS, Codex and Claude Code usage monitoring, paired iPhone integration, custom lock screen functionality, and cross-device synchronization of local notes, tasks and settings. These are deferred beyond the initial release and are not required by the core application.
+
+See the full [development roadmap](https://github.com/chrislleung/halcyon/blob/develop/docs/halcyon/DEVELOPMENT_ROADMAP.md) and [deferred backlog](https://github.com/chrislleung/halcyon/blob/develop/docs/halcyon/FUTURE_BACKLOG.md).
+
+## Build and explore Halcyon
+
+Halcyon's development target is Windows 11 x64 with stable Rust and the MSVC build tools. Development binaries are experimental; use an isolated test environment and consult the [development commands](https://github.com/chrislleung/halcyon/blob/develop/docs/halcyon/COMMANDS.md) before running them.
+
+```powershell
+git clone --branch develop https://github.com/chrislleung/halcyon.git
+cd halcyon
+cargo build --release --locked --bin halcyon-dev --bin halcyon-worker
+cargo xtask ci
+```
+
+- [Architecture](https://github.com/chrislleung/halcyon/blob/develop/docs/halcyon/ARCHITECTURE.md)
+- [Product requirements](https://github.com/chrislleung/halcyon/blob/develop/docs/halcyon/PRODUCT_REQUIREMENTS.md)
+- [Security model](https://github.com/chrislleung/halcyon/blob/develop/docs/halcyon/SECURITY_MODEL.md)
+- [Verification and open defects](https://github.com/chrislleung/halcyon/blob/develop/docs/halcyon/DEFECT_REGISTER.md)
+
+## Attribution and license
+
+Halcyon is developed by [Chris Leung](https://github.com/chrislleung) as an independent extension of [frame-rust](https://github.com/aliumutidiz/frame-rust), created by Ali Umut Idiz and its contributors. The original wallpaper engine and upstream achievements belong to their respective authors. Halcyon preserves the [GPL-3.0-only license](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES.txt). No upstream acceptance or affiliation is implied.
+
+---
+
+## frame-rust upstream documentation
+
+The original README follows for reference, including upstream screenshots, features, benchmarks, downloads and credits. Its release links download **frame-rust**, not Halcyon; its performance numbers describe the upstream engine. Halcyon-specific releases are not announced here.
+
 <p align="center">
   <img src="crates/ui/assets/logo.png" alt="frame-rust logo" width="96" />
 </p>
